@@ -492,14 +492,20 @@ fn decode_walk(c: &mut Cursor) -> Result<Request, WireError> {
 
 fn decode_9p2000_l(msg_type: u8, c: &mut Cursor) -> Result<Request, WireError> {
     let msg = match msg_type {
-        TSTATFS | TREADLINK | TFSYNC => {
+        TSTATFS | TREADLINK => {
             let fid = c.u32()?;
             c.finish()?;
-            match msg_type {
-                TSTATFS => Request::Statfs { fid },
-                TREADLINK => Request::Readlink { fid },
-                _ => Request::Fsync { fid },
+            if msg_type == TSTATFS {
+                Request::Statfs { fid }
+            } else {
+                Request::Readlink { fid }
             }
+        }
+        TFSYNC => {
+            let fid = c.u32()?;
+            let _datasync = if c.buf.remaining() == 4 { c.u32()? } else { 0 };
+            c.finish()?;
+            Request::Fsync { fid }
         }
         TLOPEN => {
             let fid = c.u32()?;

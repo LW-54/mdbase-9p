@@ -1849,17 +1849,19 @@ impl CollectionStore {
                 return Err(err);
             }
         };
-        let (remote_id, revision) = self.resolve_record_ids(norm, &receipts).await;
+        let (remote_id, revision, canonical_doc) = self.resolve_record_ids(norm, &receipts).await;
+        let effective_text = canonical_doc.as_deref().unwrap_or(text);
+        let effective_bytes = Bytes::copy_from_slice(effective_text.as_bytes());
         let rid = CoreUuid(remote_id.0);
-        let b3 = b3_hash(&bytes);
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let b3 = b3_hash(&effective_bytes);
+        let size = u64::try_from(effective_bytes.len()).unwrap_or(u64::MAX);
 
         let mut st = self.state.write().await;
         st.pending_empty_creates.remove(norm);
         st.pending_truncates.remove(norm);
         st.diagnostics.clear_rejection_for_path(norm);
-        st.mem_state.insert_record(rid, norm, text);
-        st.content_by_b3.put(b3.clone(), bytes.clone());
+        st.mem_state.insert_record(rid, norm, effective_text);
+        st.content_by_b3.put(b3.clone(), effective_bytes);
         st.ensure_parent_dirs(norm, mtime_sec, &self.raw_event_log, true);
         let mut entry = RawEntry {
             path: norm.to_owned(),
@@ -1867,7 +1869,7 @@ impl CollectionStore {
                 record_id: rid,
                 remote_id,
                 revision,
-                source: Arc::from(text),
+                source: Arc::from(effective_text),
             },
             version: 1,
             mode,
@@ -1954,19 +1956,23 @@ impl CollectionStore {
         Ok(stat)
     }
 
-    async fn resolve_record_ids(&self, norm: &str, receipts: &[Receipt]) -> (B16, B32) {
+    async fn resolve_record_ids(
+        &self,
+        norm: &str,
+        receipts: &[Receipt],
+    ) -> (B16, B32, Option<String>) {
         if let Some(rv) = receipts
             .iter()
             .filter_map(|r| r.records.as_ref())
             .flatten()
             .find(|rv| rv.path == norm)
         {
-            return (rv.id, rv.revision);
+            return (rv.id, rv.revision, rv.document.clone());
         }
         let include = Include {
             effective: Some(false),
             body: Some(false),
-            document: Some(false),
+            document: Some(true),
             diagnostics: Some(false),
         };
         if let Ok(rv) = self
@@ -1974,9 +1980,9 @@ impl CollectionStore {
             .get(RecordTarget::Path(norm.to_owned()), include)
             .await
         {
-            return (rv.id, rv.revision);
+            return (rv.id, rv.revision, rv.document);
         }
-        (new_uuid_v7(), B32([0; 32]))
+        (new_uuid_v7(), B32([0; 32]), None)
     }
 
     async fn record_write_rejection(&self, path: &str, err: &VfsError, bytes: Bytes) {
@@ -2001,7 +2007,7 @@ impl CollectionStore {
             include: Some(Include {
                 effective: Some(false),
                 body: Some(false),
-                document: Some(false),
+                document: Some(true),
                 diagnostics: Some(false),
             }),
             wait: Some(WaitFor::Confirmed),

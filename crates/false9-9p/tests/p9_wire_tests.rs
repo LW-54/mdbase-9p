@@ -371,10 +371,23 @@ async fn p9_2000l_statfs_mkdir_lcreate_fsync_and_setattr() {
     .await
     .unwrap();
     assert_eq!(
-        rpc(&mut client, TFSYNC, 7, |p| p.put_u32_le(2))
-            .await
-            .unwrap()
-            .0,
+        rpc(&mut client, TFSYNC, 7, |p| {
+            p.put_u32_le(2);
+            p.put_u32_le(0);
+        })
+        .await
+        .unwrap()
+        .0,
+        RFSYNC
+    );
+    assert_eq!(
+        rpc(&mut client, TFSYNC, 8, |p| {
+            p.put_u32_le(2);
+            p.put_u32_le(1);
+        })
+        .await
+        .unwrap()
+        .0,
         RFSYNC
     );
     assert_eq!(
@@ -398,6 +411,86 @@ async fn p9_2000l_statfs_mkdir_lcreate_fsync_and_setattr() {
     rpc(&mut client, TCLUNK, 9, |p| p.put_u32_le(2))
         .await
         .unwrap();
+
+    drop(client);
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn p9_2000l_fsync_accepts_linux_15_byte_and_legacy_11_byte() {
+    let ram = RamFs::new("p9-2000l-fsync-variants");
+    let root = ram.attach("", "u", None).await.unwrap();
+    root.create("note.md", OpenFlags::read_write(), 0o644, 0, None)
+        .await
+        .unwrap();
+    root.clunk().await.unwrap();
+
+    let svc: Arc<dyn Service> = ram;
+    let (mut client, server) = tokio::io::duplex(65_536);
+    let (sr, sw) = tokio::io::split(server);
+    let srv_task = tokio::spawn(serve_stream(sr, sw, svc, None));
+    setup_9p2000l_client(&mut client).await.unwrap();
+
+    assert_eq!(
+        rpc(&mut client, TWALK, 1, |p| {
+            p.put_u32_le(1);
+            p.put_u32_le(2);
+            p.put_u16_le(1);
+            put_str(p, "note.md");
+        })
+        .await
+        .unwrap()
+        .0,
+        RWALK
+    );
+    assert_eq!(
+        rpc(&mut client, TLOPEN, 2, |p| {
+            p.put_u32_le(2);
+            p.put_u32_le(2);
+        })
+        .await
+        .unwrap()
+        .0,
+        RLOPEN
+    );
+    for (tag, datasync) in [(3, 0_u32), (4, 1_u32)] {
+        assert_eq!(
+            rpc(&mut client, TFSYNC, tag, |p| {
+                p.put_u32_le(2);
+                p.put_u32_le(datasync);
+            })
+            .await
+            .unwrap()
+            .0,
+            RFSYNC
+        );
+    }
+    assert_eq!(
+        rpc(&mut client, TFSYNC, 5, |p| p.put_u32_le(2))
+            .await
+            .unwrap()
+            .0,
+        RFSYNC
+    );
+    let bad_fsync = rpc(&mut client, TFSYNC, 6, |p| {
+        p.put_u32_le(2);
+        p.put_u32_le(0);
+        p.put_u32_le(0);
+    })
+    .await;
+    assert!(
+        bad_fsync
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains(&format!("type {RLERROR}"))),
+        "expected RLERROR for 19-byte Tfsync, got {bad_fsync:?}"
+    );
+    assert_eq!(
+        rpc(&mut client, TCLUNK, 7, |p| p.put_u32_le(2))
+            .await
+            .unwrap()
+            .0,
+        RCLUNK
+    );
 
     drop(client);
     srv_task.abort();

@@ -7,10 +7,10 @@ use false9::dotfs::{b3_hash, unescape_path};
 use false9::{DMTMP, Fid, OpenFlags, RamFs, Service};
 use false9_9p::serve_stream;
 use false9_9p::wire::{
-    NONUNAME, P9_SETATTR_SIZE, P9_STATS_BASIC, RATTACH, RCLUNK, RGETATTR, RLCREATE, RLERROR,
-    RLOPEN, RMKDIR, RREAD, RREADDIR, RREADLINK, RRENAMEAT, RSETATTR, RSYMLINK, RUNLINKAT, RVERSION,
-    RWALK, RWRITE, TATTACH, TCLUNK, TGETATTR, TLCREATE, TLOPEN, TMKDIR, TREAD, TREADDIR, TREADLINK,
-    TRENAMEAT, TSETATTR, TSYMLINK, TUNLINKAT, TVERSION, TWALK, TWRITE,
+    NONUNAME, P9_SETATTR_SIZE, P9_STATS_BASIC, RATTACH, RCLUNK, RFSYNC, RGETATTR, RLCREATE,
+    RLERROR, RLOPEN, RMKDIR, RREAD, RREADDIR, RREADLINK, RRENAMEAT, RSETATTR, RSYMLINK, RUNLINKAT,
+    RVERSION, RWALK, RWRITE, TATTACH, TCLUNK, TFSYNC, TGETATTR, TLCREATE, TLOPEN, TMKDIR, TREAD,
+    TREADDIR, TREADLINK, TRENAMEAT, TSETATTR, TSYMLINK, TUNLINKAT, TVERSION, TWALK, TWRITE,
 };
 use mdbase_connect_client::mock::MockReplica;
 use mdbase_connect_client::types::{Include, RecordTarget, Value as WireValue};
@@ -23,6 +23,7 @@ const VERSION_TAG: u16 = 0xFFFF;
 const ROOT_FID: u32 = 1;
 const O_RDONLY: u32 = 0;
 const O_RDWR: u32 = 2;
+const O_TRUNC: u32 = 0o1000;
 const AT_REMOVEDIR: u32 = 0x0200;
 const INVALID_MARKER: &str = "INVALID_TEST_MARKER";
 
@@ -587,6 +588,14 @@ impl P9LClient {
         }
         Ok(out)
     }
+
+    async fn fsync(&mut self, fid: u32, datasync: u32) -> Result<(), WireErr> {
+        let mut body = Vec::with_capacity(8);
+        put_u32(&mut body, fid);
+        put_u32(&mut body, datasync);
+        let _ = self.rpc_expect(TFSYNC, RFSYNC, &body).await?;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -793,8 +802,14 @@ async fn ram_sim_create_file(
     let create_res = cli.lcreate(fid, &name, O_RDWR, 0o644).await;
     if create_res.is_ok() {
         let wr = cli.write_all(fid, 0, &data).await;
+        let sync = if wr.is_ok() {
+            cli.fsync(fid, 0).await
+        } else {
+            Ok(())
+        };
         let _ = cli.clunk(fid).await;
         wr.map_err(|e| format!("initial write failed: {e}"))?;
+        sync.map_err(|e| format!("initial fsync failed: {e}"))?;
     } else {
         let _ = cli.clunk(fid).await;
         return Err(format!("lcreate `{full}` failed"));
@@ -823,6 +838,7 @@ async fn ram_sim_fsx_write_and_read(
     let res = async {
         cli.lopen(fid, O_RDWR).await?;
         cli.write_all(fid, offset, &payload).await?;
+        cli.fsync(fid, 0).await?;
         if let Some(entry) = oracle.files.get_mut(&path) {
             RamFsOracle::write_sparse(entry, offset, &payload)?;
         }
@@ -1872,4 +1888,93 @@ async fn mdbase_vfs_editor_and_file_manager_random_simulation() {
             "mdbase-vfs sim failed for seed {seed:#x}: {res:?}"
         );
     }
+}
+
+async fn run_micro_save_flow() -> Result<(), String> {
+    let replica = MockReplica::new();
+    let client = replica
+        .connect()
+        .await
+        .map_err(|e| format!("mock connect failed: {e}"))?;
+    let vfs = MdbaseVfs::connect_and_hydrate(client)
+        .await
+        .map_err(|e| format!("hydrate failed: {e}"))?;
+    let mut cli = P9LClient::connect(vfs.service(), "").await?;
+
+    let initial = b"---\ntitle: Micro Save\n---\n\nFirst draft of test.md with extra padding.\n";
+    let dir_fid = cli
+        .walk_path("raw")
+        .await
+        .map_err(|e| format!("walk raw failed: {e}"))?;
+    if let Err(err) = cli.lcreate(dir_fid, "test.md", O_RDWR, 0o644).await {
+        let _ = cli.clunk(dir_fid).await;
+        return Err(format!("lcreate raw/test.md failed: {err}"));
+    }
+    let step1 = async {
+        cli.write_all(dir_fid, 0, initial).await?;
+        cli.fsync(dir_fid, 0).await
+    }
+    .await;
+    let clunk1 = cli.clunk(dir_fid).await;
+    step1.map_err(|e| format!("initial create write/fsync failed: {e}"))?;
+    clunk1.map_err(|e| format!("initial clunk failed: {e}"))?;
+
+    let updated = b"---\ntitle: Micro Save\nstatus: saved\n---\n\nShort edit.\n";
+    let edit_fid = cli
+        .walk_path("raw/test.md")
+        .await
+        .map_err(|e| format!("walk raw/test.md for edit failed: {e}"))?;
+    let step2 = async {
+        cli.lopen(edit_fid, O_RDWR | O_TRUNC).await?;
+        cli.write_all(edit_fid, 0, updated).await?;
+        cli.fsync(edit_fid, 1).await
+    }
+    .await;
+    let clunk2 = cli.clunk(edit_fid).await;
+    step2.map_err(|e| format!("overwrite write/fsync(1) failed: {e}"))?;
+    clunk2.map_err(|e| format!("edit clunk failed: {e}"))?;
+
+    let read_fid = cli
+        .walk_path("raw/test.md")
+        .await
+        .map_err(|e| format!("walk raw/test.md for read failed: {e}"))?;
+    let wire_bytes = async {
+        cli.lopen(read_fid, O_RDONLY).await?;
+        cli.read_to_end(read_fid, 4096).await
+    }
+    .await;
+    let _ = cli.clunk(read_fid).await;
+    let wire_bytes = wire_bytes.map_err(|e| format!("9P readback failed: {e}"))?;
+    if wire_bytes.as_slice() != updated {
+        return Err(format!(
+            "9P readback mismatch: got {:?}",
+            String::from_utf8_lossy(&wire_bytes)
+        ));
+    }
+
+    let ext = replica
+        .connect()
+        .await
+        .map_err(|e| format!("ext connect failed: {e}"))?;
+    let include = Include {
+        effective: Some(false),
+        body: Some(false),
+        document: Some(true),
+        diagnostics: Some(false),
+    };
+    let remote = ext
+        .get(RecordTarget::Path("test.md".to_owned()), include)
+        .await
+        .map_err(|e| format!("remote get test.md failed: {e}"))?;
+    let remote_doc = remote.document.unwrap_or_default();
+    if remote_doc.as_bytes() != updated {
+        return Err(format!("remote document mismatch: got {remote_doc:?}"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn micro_editor_9p2000l_save_with_linux_tfsync() {
+    let res = run_micro_save_flow().await;
+    assert!(res.is_ok(), "micro editor save flow failed: {res:?}");
 }

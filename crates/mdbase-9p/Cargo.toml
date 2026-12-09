@@ -1,0 +1,19 @@
+[package]
+name = "mdbase-9p"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "9P file server client for mdbase-connect collections"
+
+[dependencies]
+mdbase-connect-client = { path = "../mdbase-connect-client" }
+mdbase-vfs = { path = "../mdbase-vfs" }
+mdbase-9p-rs9p = { path = "../mdbase-9p-rs9p" }
+clap.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

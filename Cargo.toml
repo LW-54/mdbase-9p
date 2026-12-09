@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mdbase-connect-client",
+    "crates/mdbase-vfs",
+    "crates/mdbase-9p-rs9p",
+    "crates/mdbase-9p",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/LW-54/mdbase-9p"
+
+[workspace.dependencies]
+mdbn-wire = { git = "https://github.com/mdbase-dev/mdbase-connect", rev = "0f6aa5ed76f362a972f5c214f1a5cc831a3338c4" }
+mdbn-noise = { git = "https://github.com/mdbase-dev/mdbase-connect", rev = "0f6aa5ed76f362a972f5c214f1a5cc831a3338c4" }
+rs9p = "0.13"
+
+tokio = { version = "1", features = ["sync", "time", "macros"] }
+async-trait = "0.1"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sha2 = "0.10"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+clap = { version = "4", features = ["derive"] }
+nix = { version = "0.30", features = ["fs", "user"] }
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+unchecked_time_subtraction = "deny"
+todo = "deny"
+string_slice = "deny"
+panic_in_result_fn = "deny"
+panic = "deny"
+exit = "deny"
+as_conversions = "deny"

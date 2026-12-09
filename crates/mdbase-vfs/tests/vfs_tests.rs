@@ -1,0 +1,248 @@
+use mdbase_connect_client::mock::MockReplica;
+use mdbase_vfs::{MdbaseVfs, OpenFlags, QidKind, SetAttr, VfsError, VfsHandle};
+
+async fn walk_path(
+    vfs: &MdbaseVfs,
+    start: &VfsHandle,
+    components: &[&str],
+) -> mdbase_vfs::Result<VfsHandle> {
+    let mut cur = start.clone();
+    for &c in components {
+        cur = vfs.walk_step(&cur, c).await?;
+    }
+    Ok(cur)
+}
+
+#[tokio::test]
+async fn vfs_raw_crud_truncate_rename_and_binary_files() {
+    let replica = MockReplica::demo();
+    let client = replica.connect().await.unwrap();
+    let vfs = MdbaseVfs::new(client).await.unwrap();
+    let root = vfs.attach("").unwrap();
+
+    // Root entries: ctl, raw
+    let root_entries = vfs.readdir(&root).await.unwrap();
+    let root_names: Vec<_> = root_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(root_names, vec!["ctl", "raw"]);
+
+    // Walk & read existing note
+    let mut welcome = walk_path(&vfs, &root, &["raw", "notes", "welcome.md"])
+        .await
+        .unwrap();
+    vfs.open(&mut welcome, OpenFlags::read_only())
+        .await
+        .unwrap();
+    let bytes = vfs.read(&welcome, 0, 4096).await.unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("Welcome to mdbase-9p"));
+    vfs.clunk(&mut welcome).await.unwrap();
+
+    // Create a new folder via mkdir, then create & write a record inside it
+    let raw_dir = walk_path(&vfs, &root, &["raw"]).await.unwrap();
+    vfs.mkdir(&raw_dir, "inbox", 0o755).await.unwrap();
+
+    let mut inbox_dir = walk_path(&vfs, &root, &["raw", "inbox"]).await.unwrap();
+    vfs.create(
+        &mut inbox_dir,
+        "idea.md",
+        OpenFlags::read_write().with_truncate(true),
+        0o644,
+    )
+    .await
+    .unwrap();
+    let initial = b"---\ntitle: First Draft\n---\nHello world\n";
+    vfs.write(&mut inbox_dir, 0, initial).await.unwrap();
+    vfs.fsync(&mut inbox_dir).await.unwrap();
+    vfs.clunk(&mut inbox_dir).await.unwrap();
+
+    // Re-open with O_TRUNC and overwrite
+    let mut idea = walk_path(&vfs, &root, &["raw", "inbox", "idea.md"])
+        .await
+        .unwrap();
+    vfs.open(&mut idea, OpenFlags::read_write().with_truncate(true))
+        .await
+        .unwrap();
+    let updated = b"---\ntitle: Second Draft\n---\nReplaced via O_TRUNC\n";
+    vfs.write(&mut idea, 0, updated).await.unwrap();
+    vfs.fsync(&mut idea).await.unwrap();
+    vfs.clunk(&mut idea).await.unwrap();
+
+    // Verify setattr(size = 0) truncation
+    let mut idea_trunc = walk_path(&vfs, &root, &["raw", "inbox", "idea.md"])
+        .await
+        .unwrap();
+    vfs.setattr(
+        &mut idea_trunc,
+        SetAttr {
+            size: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    vfs.open(&mut idea_trunc, OpenFlags::read_only())
+        .await
+        .unwrap();
+    assert_eq!(vfs.read(&idea_trunc, 0, 1024).await.unwrap(), b"");
+    vfs.clunk(&mut idea_trunc).await.unwrap();
+
+    // Cross-folder rename from raw/inbox/idea.md -> raw/notes/promoted.md
+    let inbox_dir = walk_path(&vfs, &root, &["raw", "inbox"]).await.unwrap();
+    let notes_dir = walk_path(&vfs, &root, &["raw", "notes"]).await.unwrap();
+    vfs.rename(&inbox_dir, "idea.md", &notes_dir, "promoted.md")
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        walk_path(&vfs, &root, &["raw", "inbox", "idea.md"]).await,
+        Err(VfsError::NotFound)
+    ));
+    let promoted = walk_path(&vfs, &root, &["raw", "notes", "promoted.md"])
+        .await
+        .unwrap();
+    assert_eq!(promoted.qid.kind, QidKind::File);
+
+    // Now inbox is empty -> rmdir succeeds
+    vfs.unlink(&raw_dir, "inbox", true).await.unwrap();
+
+    // Upload & read back a binary asset
+    let mut assets_dir = walk_path(&vfs, &root, &["raw", "assets"]).await.unwrap();
+    vfs.create(
+        &mut assets_dir,
+        "blob.bin",
+        OpenFlags::read_write().with_truncate(true),
+        0o644,
+    )
+    .await
+    .unwrap();
+    let bin: Vec<u8> = (0..5000_usize)
+        .map(|i| u8::try_from(i % 256).unwrap())
+        .collect();
+    vfs.write(&mut assets_dir, 0, &bin).await.unwrap();
+    vfs.fsync(&mut assets_dir).await.unwrap();
+    vfs.clunk(&mut assets_dir).await.unwrap();
+
+    let mut blob = walk_path(&vfs, &root, &["raw", "assets", "blob.bin"])
+        .await
+        .unwrap();
+    vfs.open(&mut blob, OpenFlags::read_only()).await.unwrap();
+    assert_eq!(vfs.read(&blob, 0, 10_000).await.unwrap(), bin);
+    vfs.clunk(&mut blob).await.unwrap();
+
+    // Unlink binary file
+    let assets_dir = walk_path(&vfs, &root, &["raw", "assets"]).await.unwrap();
+    vfs.unlink(&assets_dir, "blob.bin", false).await.unwrap();
+}
+
+#[tokio::test]
+async fn vfs_qttmp_atomic_save_and_rejected_buffer_recovery() {
+    let replica = MockReplica::demo();
+    let client = replica.connect().await.unwrap();
+    let vfs = MdbaseVfs::new(client).await.unwrap();
+    let root = vfs.attach("").unwrap();
+
+    let mut notes_dir = walk_path(&vfs, &root, &["raw", "notes"]).await.unwrap();
+
+    // Editor atomic save: create temp file `.welcome.md.swp`, write, and rename over `welcome.md`
+    let qid = vfs
+        .create(
+            &mut notes_dir,
+            ".welcome.md.swp",
+            OpenFlags::read_write().with_truncate(true),
+            0o600,
+        )
+        .await
+        .unwrap();
+    assert_eq!(qid.kind, QidKind::Tmp);
+
+    let atomic_body = b"---\ntitle: Atomic Update\n---\nSaved atomically via QTTMP\n";
+    vfs.write(&mut notes_dir, 0, atomic_body).await.unwrap();
+    vfs.fsync(&mut notes_dir).await.unwrap();
+    vfs.clunk(&mut notes_dir).await.unwrap();
+
+    let notes_dir = walk_path(&vfs, &root, &["raw", "notes"]).await.unwrap();
+    vfs.rename(&notes_dir, ".welcome.md.swp", &notes_dir, "welcome.md")
+        .await
+        .unwrap();
+
+    // Verify temp file is gone and real welcome.md contains atomic_body
+    assert!(matches!(
+        walk_path(&vfs, &root, &["raw", "notes", ".welcome.md.swp"]).await,
+        Err(VfsError::NotFound)
+    ));
+    let mut welcome = walk_path(&vfs, &root, &["raw", "notes", "welcome.md"])
+        .await
+        .unwrap();
+    vfs.open(&mut welcome, OpenFlags::read_only())
+        .await
+        .unwrap();
+    assert_eq!(vfs.read(&welcome, 0, 4096).await.unwrap(), atomic_body);
+
+    // Now test validation rejection: write `INVALID_TEST_MARKER` and fsync -> error + /ctl/rejected + /ctl/errors
+    vfs.clunk(&mut welcome).await.unwrap();
+    let mut welcome_w = walk_path(&vfs, &root, &["raw", "notes", "welcome.md"])
+        .await
+        .unwrap();
+    vfs.open(&mut welcome_w, OpenFlags::read_write().with_truncate(true))
+        .await
+        .unwrap();
+    let bad_doc = b"---\ntitle: Bad\n---\nContains INVALID_TEST_MARKER\n";
+    vfs.write(&mut welcome_w, 0, bad_doc).await.unwrap();
+    let err = vfs.fsync(&mut welcome_w).await.unwrap_err();
+    assert!(matches!(err, VfsError::ValidationFailed(_)));
+
+    // Check /ctl/rejected has the unsaved buffer and /ctl/errors recorded the issue
+    let rej_dir = walk_path(&vfs, &root, &["ctl", "rejected"]).await.unwrap();
+    let rej_entries = vfs.readdir(&rej_dir).await.unwrap();
+    assert_eq!(rej_entries.len(), 1);
+    let mut rej_file = vfs.walk_step(&rej_dir, &rej_entries[0].name).await.unwrap();
+    vfs.open(&mut rej_file, OpenFlags::read_only())
+        .await
+        .unwrap();
+    assert_eq!(vfs.read(&rej_file, 0, 4096).await.unwrap(), bad_doc);
+    vfs.clunk(&mut rej_file).await.unwrap();
+
+    let mut err_file = walk_path(&vfs, &root, &["ctl", "errors"]).await.unwrap();
+    vfs.open(&mut err_file, OpenFlags::read_only())
+        .await
+        .unwrap();
+    let err_log = String::from_utf8(vfs.read(&err_file, 0, 8192).await.unwrap()).unwrap();
+    assert!(err_log.contains("invalid_record"));
+    vfs.clunk(&mut err_file).await.unwrap();
+}
+
+#[tokio::test]
+async fn vfs_live_changes_push_updates_cache_and_ctl_status() {
+    let replica = MockReplica::demo();
+    let client = replica.connect().await.unwrap();
+    let vfs = MdbaseVfs::new(client).await.unwrap();
+    let root = vfs.attach("").unwrap();
+
+    // Out-of-band external record creation on replica
+    replica
+        .put_record_external("notes/from_phone.md", "---\ntitle: Mobile\n---\nSynced\n")
+        .await;
+
+    // Wait briefly for the background `changes` push task to update CollectionCache
+    let mut found = false;
+    for _ in 0..40 {
+        if walk_path(&vfs, &root, &["raw", "notes", "from_phone.md"])
+            .await
+            .is_ok()
+        {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(found, "live changes push should expose new record in /raw");
+
+    // Check /ctl/status reflects updated record count
+    let mut status_file = walk_path(&vfs, &root, &["ctl", "status"]).await.unwrap();
+    vfs.open(&mut status_file, OpenFlags::read_only())
+        .await
+        .unwrap();
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&vfs.read(&status_file, 0, 8192).await.unwrap()).unwrap();
+    assert_eq!(status_json["cache"]["records"].as_u64(), Some(3));
+}

@@ -1,0 +1,23 @@
+[package]
+name = "mdbase-vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Portable, protocol-agnostic synthetic VFS core for mdbase collections"
+
+[dependencies]
+mdbase-connect-client = { path = "../mdbase-connect-client", default-features = false }
+tokio.workspace = true
+async-trait.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+
+[lints]
+workspace = true

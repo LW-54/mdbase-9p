@@ -1,0 +1,21 @@
+[package]
+name = "mdbase-9p-rs9p"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "9P2000.L server adapter for mdbase-vfs built on rs9p"
+
+[dependencies]
+mdbase-vfs = { path = "../mdbase-vfs" }
+rs9p.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["full"] }
+nix.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+mdbase-connect-client = { path = "../mdbase-connect-client", default-features = false }
+
+[lints]
+workspace = true

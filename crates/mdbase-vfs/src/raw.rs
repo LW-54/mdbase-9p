@@ -11,7 +11,7 @@ use mdbase_connect_client::types::{
 };
 use tokio::sync::RwLock;
 
-use crate::cache::{CachedEntry, CollectionCache};
+use crate::cache::{CachedEntry, CollectionCache, FileMeta, RecordMeta, ResourceMeta};
 use crate::ctl::CtlState;
 use crate::error::{Result, VfsError};
 use crate::namespace::{Namespace, OpenHandle};
@@ -399,24 +399,37 @@ impl RawNamespace {
             let out_id = view.id;
             let out_rev = view.digest;
             self.cache.upsert_file(&view).await;
+            self.cache
+                .put_file_bytes(out_id, out_rev, data.to_vec())
+                .await;
             Ok((Some(out_id), Some(out_rev)))
         } else {
             Ok((ctx.id, Some(sha256_hash(data))))
         }
     }
 
-    async fn open_record_buffer(&self, id: B16, truncate: bool) -> Result<RawOpenState> {
+    async fn open_record_buffer(&self, meta: &RecordMeta, truncate: bool) -> Result<RawOpenState> {
+        if let Some(base_text) = self.cache.get_record_doc(meta.id, meta.revision).await {
+            let data = if truncate {
+                Vec::new()
+            } else {
+                base_text.as_bytes().to_vec()
+            };
+            return Ok(RawOpenState::Buffer {
+                path: meta.path.clone(),
+                kind: RawKind::Record,
+                is_new: false,
+                id: Some(meta.id),
+                base_revision: Some(meta.revision),
+                base_doc: Some(base_text),
+                data,
+                dirty: truncate,
+            });
+        }
+
         let rec = self
             .client
-            .get(
-                RecordTarget::Id(id),
-                Include {
-                    effective: None,
-                    body: None,
-                    document: Some(true),
-                    diagnostics: None,
-                },
-            )
+            .get(RecordTarget::Id(meta.id), include_document())
             .await
             .map_err(|e| map_mdbase_err(&e))?;
         self.cache.upsert_record(&rec).await;
@@ -438,10 +451,36 @@ impl RawNamespace {
         })
     }
 
-    async fn open_resource_buffer(&self, path: &str, truncate: bool) -> Result<RawOpenState> {
+    async fn open_resource_buffer(
+        &self,
+        meta: &ResourceMeta,
+        truncate: bool,
+    ) -> Result<RawOpenState> {
+        if let Some(base_text) = self
+            .cache
+            .get_resource_text(&meta.path, meta.revision)
+            .await
+        {
+            let data = if truncate {
+                Vec::new()
+            } else {
+                base_text.as_bytes().to_vec()
+            };
+            return Ok(RawOpenState::Buffer {
+                path: meta.path.clone(),
+                kind: RawKind::Resource,
+                is_new: false,
+                id: None,
+                base_revision: Some(meta.revision),
+                base_doc: Some(base_text),
+                data,
+                dirty: truncate,
+            });
+        }
+
         let res = self
             .client
-            .get_resource(path)
+            .get_resource(&meta.path)
             .await
             .map_err(|e| map_mdbase_err(&e))?;
         self.cache.upsert_resource(&res).await;
@@ -463,21 +502,42 @@ impl RawNamespace {
         })
     }
 
-    async fn open_file_buffer(&self, id: B16, truncate: bool) -> Result<RawOpenState> {
-        let (view, bytes) = if truncate {
-            let v = self
-                .client
-                .get_file(RecordTarget::Id(id))
-                .await
-                .map_err(|e| map_mdbase_err(&e))?;
-            (v, Vec::new())
-        } else {
-            self.client
-                .read_file(RecordTarget::Id(id), None, None)
-                .await
-                .map_err(|e| map_mdbase_err(&e))?
-        };
+    async fn open_file_buffer(&self, meta: &FileMeta, truncate: bool) -> Result<RawOpenState> {
+        if truncate {
+            return Ok(RawOpenState::Buffer {
+                path: meta.path.clone(),
+                kind: RawKind::File,
+                is_new: false,
+                id: Some(meta.id),
+                base_revision: Some(meta.revision),
+                base_doc: None,
+                data: Vec::new(),
+                dirty: true,
+            });
+        }
+
+        if let Some(bytes) = self.cache.get_file_bytes(meta.id, meta.revision).await {
+            return Ok(RawOpenState::Buffer {
+                path: meta.path.clone(),
+                kind: RawKind::File,
+                is_new: false,
+                id: Some(meta.id),
+                base_revision: Some(meta.revision),
+                base_doc: None,
+                data: bytes,
+                dirty: false,
+            });
+        }
+
+        let (view, bytes) = self
+            .client
+            .read_file(RecordTarget::Id(meta.id), None, None)
+            .await
+            .map_err(|e| map_mdbase_err(&e))?;
         self.cache.upsert_file(&view).await;
+        self.cache
+            .put_file_bytes(view.id, view.digest, bytes.clone())
+            .await;
         Ok(RawOpenState::Buffer {
             path: view.path,
             kind: RawKind::File,
@@ -486,7 +546,7 @@ impl RawNamespace {
             base_revision: Some(view.digest),
             base_doc: None,
             data: bytes,
-            dirty: truncate,
+            dirty: false,
         })
     }
 
@@ -512,24 +572,21 @@ impl RawNamespace {
         let existing = self.cache.lookup(new_path).await;
         let (kind, is_new, id, base_revision, base_doc) = match existing {
             Some(CachedEntry::Record(m)) => {
-                // Fetch current document so `Op::Document` includes `base` (classified as
-                // `records.edit` with 3-way merge rather than `records.create`).
-                let (rev, doc) = match self
-                    .client
-                    .get(
-                        RecordTarget::Id(m.id),
-                        Include {
-                            effective: None,
-                            body: None,
-                            document: Some(true),
-                            diagnostics: None,
-                        },
-                    )
-                    .await
-                {
-                    Ok(view) => (view.revision, view.document),
-                    Err(_) => (m.revision, None),
-                };
+                // Include `base` so `Op::Document` is classified as `records.edit` (3-way merge)
+                // rather than `records.create`. Prefer cached doc to avoid an extra round-trip.
+                let (rev, doc) =
+                    if let Some(cached_doc) = self.cache.get_record_doc(m.id, m.revision).await {
+                        (m.revision, Some(cached_doc))
+                    } else {
+                        match self
+                            .client
+                            .get(RecordTarget::Id(m.id), include_document())
+                            .await
+                        {
+                            Ok(view) => (view.revision, view.document),
+                            Err(_) => (m.revision, None),
+                        }
+                    };
                 (RawKind::Record, false, Some(m.id), Some(rev), doc)
             }
             Some(CachedEntry::Resource(m)) => {
@@ -1168,10 +1225,10 @@ impl Namespace for RawNamespace {
             .await
             .ok_or(VfsError::NotFound)?;
         let qid = qid_file("raw", &entry.qid_key(), entry.version());
-        let state = match entry {
-            CachedEntry::Record(meta) => self.open_record_buffer(meta.id, truncate).await?,
-            CachedEntry::Resource(meta) => self.open_resource_buffer(&meta.path, truncate).await?,
-            CachedEntry::File(meta) => self.open_file_buffer(meta.id, truncate).await?,
+        let state = match &entry {
+            CachedEntry::Record(meta) => self.open_record_buffer(meta, truncate).await?,
+            CachedEntry::Resource(meta) => self.open_resource_buffer(meta, truncate).await?,
+            CachedEntry::File(meta) => self.open_file_buffer(meta, truncate).await?,
         };
         Ok((qid, OpenHandle::Raw(state)))
     }

@@ -47,7 +47,7 @@ cargo run -p mdbase-9p -- serve --mock --unix /tmp/mdbase-9p.sock
 
 ### Test shell with `mdbase-9p` + `yazi` (one command)
 
-Enter a lightweight Nix shell containing `mdbase-9p`, `yazi`, `jq`, `rg`, `fd`, and mount helpers (`mdbase-mount`, `mdbase-umount`, `mdbase-status`, `mdbase-logs`):
+Enter a lightweight Nix shell containing `mdbase-9p`, `yazi`, `jq`, `rg`, `fd`, and mount helpers (`mdbase-mount`, `mdbase-umount`, `mdbase-status`, `mdbase-events`, `mdbase-logs`):
 
 ```bash
 nix develop github:LW-54/mdbase-9p#test
@@ -65,7 +65,8 @@ mdbase-mount notes            # or: mdbase-mount --mock
 # Browse, edit, create, rename, and delete notes live in yazi
 yazi /tmp/mdbase-mnt/raw
 
-# Inspect live sync status, errors, or watch live sync logs
+# Stream live change events, inspect sync/cache status, or watch logs
+mdbase-events
 mdbase-status
 mdbase-logs
 
@@ -105,8 +106,9 @@ This repository follows the [`LW-54/rust-env`](https://github.com/LW-54/rust-env
 
 ## Current Core Namespace
 
-- `/raw/` — 1:1 read/write passthrough of records (`.md`), resources (`mdbase.yaml`, `_types/`, `_contracts/`), and binary files, supporting cross-folder `mv` with automatic link updates and editor atomic-save temp files (`*.swp`, `*~`, `4913`).
-- `/ctl/status` — live JSON session, sync, and cache metrics.
+- `/raw/` — 1:1 read/write passthrough of records (`.md`), resources (`mdbase.yaml`, `_types/`, `_contracts/`), and binary files, backed by an in-memory content cache (markdown docs, collection resources, and a 64 MiB LRU binary cache kept fresh via live `changes` pushes) for zero-RPC reads, plus cross-folder `mv` with automatic link updates and editor atomic-save temp files (`*.swp`, `*~`, `4913`).
+- `/ctl/events` — blocking Plan 9-style NDJSON stream emitting live change events (`kind`, `path`, `entity`, `revision`, `source`, `view_gen`) as soon as remote or local mutations land (cancellable via 9P `TFlush`, never blocking concurrent filesystem operations).
+- `/ctl/status` — live JSON session, sync, and cache (including content cache hits/misses/bytes) metrics.
 - `/ctl/errors` — diagnostic log of rejected mutations and transport errors.
 - `/ctl/refresh` — write anything to trigger a full collection cache resync.
 - `/ctl/rejected/` — preserved buffers from writes rejected by validation or CAS conflicts.

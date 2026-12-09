@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use mdbase_connect_client::CollectionClient;
 use mdbase_connect_client::error::MdbaseError;
 use serde::Serialize;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock, broadcast};
 
-use crate::cache::CollectionCache;
+use crate::cache::{CollectionCache, VfsEvent};
 use crate::error::{Result, VfsError};
 use crate::namespace::{Namespace, OpenHandle};
 use crate::qid::{Qid, qid_dir, qid_file};
@@ -204,6 +204,12 @@ impl CtlNamespace {
                 "files": counts.files,
                 "resources": counts.resources,
                 "empty_dirs": counts.empty_dirs,
+                "cached_record_docs": counts.cached_record_docs,
+                "cached_resource_texts": counts.cached_resource_texts,
+                "cached_file_blobs": counts.cached_file_blobs,
+                "cached_file_bytes": counts.cached_file_bytes,
+                "hits": counts.cache_hits,
+                "misses": counts.cache_misses,
                 "view_gen": counts.view_gen,
             },
             "error_count": error_count,
@@ -215,8 +221,71 @@ impl CtlNamespace {
     }
 }
 
+/// Per-open-fid blocking NDJSON stream reader for `/ctl/events`.
+pub struct EventStreamReader {
+    rx: broadcast::Receiver<VfsEvent>,
+    pending: VecDeque<u8>,
+}
+
+impl EventStreamReader {
+    const fn new(rx: broadcast::Receiver<VfsEvent>) -> Self {
+        Self {
+            rx,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn push_event(&mut self, ev: &VfsEvent) {
+        if let Ok(mut line) = serde_json::to_string(ev) {
+            line.push('\n');
+            self.pending.extend(line.into_bytes());
+        }
+    }
+
+    fn push_lagged(&mut self, skipped: u64) {
+        let line = format!("{{\"kind\":\"reset\",\"source\":\"lagged\",\"skipped\":{skipped}}}\n");
+        self.pending.extend(line.into_bytes());
+    }
+
+    fn drain_up_to(&mut self, count: usize) -> Vec<u8> {
+        let n = count.min(self.pending.len());
+        self.pending.drain(..n).collect()
+    }
+
+    async fn read_next(&mut self, count: usize) -> Vec<u8> {
+        if count == 0 {
+            return Vec::new();
+        }
+        if !self.pending.is_empty() {
+            return self.drain_up_to(count);
+        }
+
+        match self.rx.recv().await {
+            Ok(ev) => self.push_event(&ev),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => self.push_lagged(skipped),
+            Err(broadcast::error::RecvError::Closed) => return Vec::new(),
+        }
+
+        // Coalesce any additional already-queued events that fit within `count`.
+        while self.pending.len() < count {
+            match self.rx.try_recv() {
+                Ok(ev) => self.push_event(&ev),
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    self.push_lagged(skipped);
+                }
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => break,
+            }
+        }
+
+        self.drain_up_to(count)
+    }
+}
+
 pub enum CtlOpenState {
     ReadSnapshot { data: Vec<u8> },
+    EventStream(Arc<Mutex<EventStreamReader>>),
     RefreshSink,
 }
 
@@ -230,6 +299,7 @@ impl Namespace for CtlNamespace {
         match (rel_dir, child) {
             ("", "status") => Ok(qid_file("ctl", "status", 0)),
             ("", "errors") => Ok(qid_file("ctl", "errors", 0)),
+            ("", "events") => Ok(qid_file("ctl", "events", 0)),
             ("", "refresh") => Ok(qid_file("ctl", "refresh", 0)),
             ("", "rejected") => Ok(qid_dir("ctl", "rejected")),
             ("rejected", name) => {
@@ -277,6 +347,7 @@ impl Namespace for CtlNamespace {
                     u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                 ))
             }
+            "events" => Ok(file_attr(qid_file("ctl", "events", 0), 0o444, 0)),
             "refresh" => Ok(file_attr(qid_file("ctl", "refresh", 0), 0o200, 0)),
             rest => {
                 let Some(name) = rest.strip_prefix("rejected/") else {
@@ -314,6 +385,10 @@ impl Namespace for CtlNamespace {
                 DirEntry {
                     name: "errors".to_owned(),
                     qid: qid_file("ctl", "errors", 0),
+                },
+                DirEntry {
+                    name: "events".to_owned(),
+                    qid: qid_file("ctl", "events", 0),
                 },
                 DirEntry {
                     name: "refresh".to_owned(),
@@ -364,6 +439,16 @@ impl Namespace for CtlNamespace {
                     OpenHandle::Ctl(CtlOpenState::ReadSnapshot { data }),
                 ))
             }
+            "events" => {
+                if flags.can_write() {
+                    return Err(VfsError::ReadOnly);
+                }
+                let reader = EventStreamReader::new(self.cache.subscribe_events());
+                Ok((
+                    qid_file("ctl", "events", 0),
+                    OpenHandle::Ctl(CtlOpenState::EventStream(Arc::new(Mutex::new(reader)))),
+                ))
+            }
             "refresh" => Ok((
                 qid_file("ctl", "refresh", 0),
                 OpenHandle::Ctl(CtlOpenState::RefreshSink),
@@ -405,6 +490,9 @@ impl Namespace for CtlNamespace {
                 }
                 let end = off.saturating_add(count).min(data.len());
                 Ok(data.get(off..end).unwrap_or_default().to_vec())
+            }
+            OpenHandle::Ctl(CtlOpenState::EventStream(reader)) => {
+                Ok(reader.lock().await.read_next(count).await)
             }
             OpenHandle::Ctl(CtlOpenState::RefreshSink) => Ok(Vec::new()),
             _ => Err(VfsError::InvalidInput("mismatched handle for ctl".into())),

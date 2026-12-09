@@ -14,7 +14,8 @@ async fn free_tcp_addr() -> std::io::Result<String> {
     Ok(listener.local_addr()?.to_string())
 }
 
-async fn connect_demo_server() -> std::io::Result<(TcpStream, tokio::task::JoinHandle<()>)> {
+async fn connect_demo_server_with_replica()
+-> std::io::Result<(MockReplica, TcpStream, tokio::task::JoinHandle<()>)> {
     let replica = MockReplica::demo();
     let client = replica
         .connect()
@@ -36,6 +37,11 @@ async fn connect_demo_server() -> std::io::Result<(TcpStream, tokio::task::JoinH
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
         }
     };
+    Ok((replica, stream, server_task))
+}
+
+async fn connect_demo_server() -> std::io::Result<(TcpStream, tokio::task::JoinHandle<()>)> {
+    let (_, stream, server_task) = connect_demo_server_with_replica().await?;
     Ok((stream, server_task))
 }
 
@@ -428,5 +434,183 @@ async fn p9_2000l_create_write_fsync_renameat_and_unlink() {
     for (tag, fid) in [(12, 2), (13, 5), (14, 0)] {
         let _ = rpc(&mut stream, tag, FCall::TClunk { fid }).await;
     }
+    server_task.abort();
+}
+
+async fn send_frame(stream: &mut TcpStream, tag: u16, body: FCall) -> rs9p::Result<()> {
+    let msg = Msg { tag, body };
+    let mut payload = Vec::new();
+    write_msg(&mut payload, &msg)?;
+    let total_len = u32::try_from(payload.len().saturating_add(4))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    stream.write_all(&total_len.to_le_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn recv_msg(stream: &mut TcpStream) -> rs9p::Result<Msg> {
+    let mut len_buf = [0_u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let reply_total_len = usize::try_from(u32::from_le_bytes(len_buf))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "length overflow"))?;
+    let payload_len = reply_total_len
+        .checked_sub(4)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "short 9P reply"))?;
+    let mut payload_buf = vec![0_u8; payload_len];
+    stream.read_exact(&mut payload_buf).await?;
+    let mut cursor = Cursor::new(payload_buf);
+    Ok(read_msg(&mut cursor)?)
+}
+
+async fn open_readonly_wire_file(
+    stream: &mut TcpStream,
+    newfid: u32,
+    path: &[&str],
+    walk_tag: u16,
+    open_tag: u16,
+) -> rs9p::Result<()> {
+    let wnames = path.iter().map(|s| (*s).to_owned()).collect();
+    let walk = rpc(
+        stream,
+        walk_tag,
+        FCall::TWalk {
+            fid: 0,
+            newfid,
+            wnames,
+        },
+    )
+    .await?;
+    if !matches!(walk, FCall::RWalk { .. }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected RWalk: {walk:?}"),
+        )
+        .into());
+    }
+    let open = rpc(
+        stream,
+        open_tag,
+        FCall::TlOpen {
+            fid: newfid,
+            flags: libc::O_RDONLY.cast_unsigned(),
+        },
+    )
+    .await?;
+    if !matches!(open, FCall::RlOpen { .. }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected RlOpen: {open:?}"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn p9_2000l_ctl_events_nonblocking_and_tflush_cancel() {
+    use std::time::Duration;
+
+    let (replica, mut stream, server_task) = connect_demo_server_with_replica().await.unwrap();
+    negotiate_and_attach(&mut stream).await.unwrap();
+
+    // Open /ctl/events on fid=1 and send a blocking TRead (tag=10).
+    open_readonly_wire_file(&mut stream, 1, &["ctl", "events"], 2, 3)
+        .await
+        .unwrap();
+    let events_read = FCall::TRead {
+        fid: 1,
+        offset: 0,
+        count: 4096,
+    };
+    send_frame(&mut stream, 10, events_read.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Concurrent TWalk/TlOpen/TRead/TClunk on /raw must complete immediately while tag=10 blocks.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        open_readonly_wire_file(&mut stream, 2, &["raw", "notes", "welcome.md"], 11, 12),
+    )
+    .await
+    .expect("TWalk/TlOpen must not deadlock while /ctl/events TRead is blocked")
+    .unwrap();
+    match rpc(
+        &mut stream,
+        13,
+        FCall::TRead {
+            fid: 2,
+            offset: 0,
+            count: 4096,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        FCall::RRead { data } => {
+            assert!(
+                String::from_utf8(data.0)
+                    .unwrap()
+                    .contains("Welcome to mdbase-9p")
+            );
+        }
+        other => panic!("unexpected RRead for welcome.md: {other:?}"),
+    }
+    assert!(matches!(
+        rpc(&mut stream, 14, FCall::TClunk { fid: 2 })
+            .await
+            .unwrap(),
+        FCall::RClunk
+    ));
+
+    // Trigger an external remote change -> pending tag=10 returns RRead with NDJSON.
+    replica
+        .put_record_external(
+            "notes/wire_event.md",
+            "---\ntitle: Wire Event\n---\nPushed over 9P\n",
+        )
+        .await;
+    let event_reply = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut stream))
+        .await
+        .expect("blocked /ctl/events TRead should reply once a change occurs")
+        .unwrap();
+    assert_eq!(event_reply.tag, 10);
+    match event_reply.body {
+        FCall::RRead { data } => {
+            let line = String::from_utf8(data.0).unwrap();
+            assert!(
+                line.contains("\"kind\":\"put\"")
+                    && line.contains("\"path\":\"notes/wire_event.md\"")
+                    && line.contains("\"source\":\"remote\""),
+                "unexpected event: {line}"
+            );
+        }
+        other => panic!("expected RRead for /ctl/events, got {other:?}"),
+    }
+
+    // Issue another blocking TRead (tag=20) and cancel it via TFlush { oldtag: 20 } (tag=21).
+    send_frame(&mut stream, 20, events_read).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let flush_reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        rpc(&mut stream, 21, FCall::TFlush { oldtag: 20 }),
+    )
+    .await
+    .expect("TFlush must cancel blocked /ctl/events TRead immediately")
+    .unwrap();
+    assert!(matches!(flush_reply, FCall::RFlush));
+
+    // Clunking fid=1 after TFlush must succeed promptly.
+    let clunk_reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        rpc(&mut stream, 22, FCall::TClunk { fid: 1 }),
+    )
+    .await
+    .expect("TClunk after TFlush should complete promptly")
+    .unwrap();
+    assert!(matches!(clunk_reply, FCall::RClunk));
+
+    let _ = rpc(&mut stream, 23, FCall::TClunk { fid: 0 }).await;
     server_task.abort();
 }

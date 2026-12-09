@@ -389,3 +389,216 @@ async fn vfs_rename_overwrites_existing_record() {
     assert_eq!(vfs.read(&welcome, 0, 4096).await.unwrap(), replacement);
     vfs.clunk(&mut welcome).await.unwrap();
 }
+
+async fn read_status_json(
+    vfs: &MdbaseVfs,
+    root: &VfsHandle,
+) -> std::result::Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut status_file = walk_path(vfs, root, &["ctl", "status"]).await?;
+    vfs.open(&mut status_file, OpenFlags::read_only()).await?;
+    let bytes = vfs.read(&status_file, 0, 16_384).await?;
+    vfs.clunk(&mut status_file).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[tokio::test]
+async fn vfs_content_cache_hits_and_remote_invalidation() {
+    let replica = MockReplica::demo();
+    let client = replica.connect().await.unwrap();
+    let vfs = MdbaseVfs::new(client).await.unwrap();
+    let root = vfs.attach("").unwrap();
+
+    // Initial hydration caches all markdown docs and collection resource texts.
+    let status0 = read_status_json(&vfs, &root).await.unwrap();
+    assert!(
+        status0["cache"]["cached_record_docs"].as_u64().unwrap_or(0) >= 2,
+        "expected hydrated record docs in cache: {status0}"
+    );
+    assert!(
+        status0["cache"]["cached_resource_texts"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected hydrated resource texts in cache: {status0}"
+    );
+    assert_eq!(status0["cache"]["hits"].as_u64(), Some(0));
+    assert_eq!(status0["cache"]["misses"].as_u64(), Some(0));
+
+    // Reading a record and a resource should hit the in-memory content cache with zero misses.
+    let mut welcome = walk_path(&vfs, &root, &["raw", "notes", "welcome.md"])
+        .await
+        .unwrap();
+    vfs.open(&mut welcome, OpenFlags::read_only())
+        .await
+        .unwrap();
+    let bytes = vfs.read(&welcome, 0, 4096).await.unwrap();
+    assert!(String::from_utf8(bytes).unwrap().contains("Welcome"));
+    vfs.clunk(&mut welcome).await.unwrap();
+
+    let mut cfg = walk_path(&vfs, &root, &["raw", "mdbase.yaml"])
+        .await
+        .unwrap();
+    vfs.open(&mut cfg, OpenFlags::read_only()).await.unwrap();
+    let cfg_bytes = vfs.read(&cfg, 0, 4096).await.unwrap();
+    assert!(
+        String::from_utf8(cfg_bytes)
+            .unwrap()
+            .contains("spec_version")
+    );
+    vfs.clunk(&mut cfg).await.unwrap();
+
+    let status1 = read_status_json(&vfs, &root).await.unwrap();
+    assert_eq!(status1["cache"]["hits"].as_u64(), Some(2));
+    assert_eq!(status1["cache"]["misses"].as_u64(), Some(0));
+
+    // Uploading a binary file caches its bytes in the bounded LRU blob cache.
+    let mut assets_dir = walk_path(&vfs, &root, &["raw", "assets"]).await.unwrap();
+    vfs.create(
+        &mut assets_dir,
+        "cached.bin",
+        OpenFlags::read_write().with_truncate(true),
+        0o644,
+    )
+    .await
+    .unwrap();
+    let bin = vec![0xAB_u8; 1024];
+    vfs.write(&mut assets_dir, 0, &bin).await.unwrap();
+    vfs.clunk(&mut assets_dir).await.unwrap();
+
+    let mut blob = walk_path(&vfs, &root, &["raw", "assets", "cached.bin"])
+        .await
+        .unwrap();
+    vfs.open(&mut blob, OpenFlags::read_only()).await.unwrap();
+    assert_eq!(vfs.read(&blob, 0, 4096).await.unwrap(), bin);
+    vfs.clunk(&mut blob).await.unwrap();
+
+    let status2 = read_status_json(&vfs, &root).await.unwrap();
+    assert_eq!(status2["cache"]["cached_file_blobs"].as_u64(), Some(1));
+    assert_eq!(status2["cache"]["cached_file_bytes"].as_u64(), Some(1024));
+    assert_eq!(status2["cache"]["hits"].as_u64(), Some(3));
+    assert_eq!(status2["cache"]["misses"].as_u64(), Some(0));
+
+    // External remote update refreshes the cached record content with zero cache misses.
+    let remote_text = "---\ntitle: Updated Remotely\n---\nFresh from remote push\n";
+    replica
+        .put_record_external("notes/welcome.md", remote_text)
+        .await;
+
+    let mut updated = false;
+    for _ in 0..40 {
+        let mut h = walk_path(&vfs, &root, &["raw", "notes", "welcome.md"])
+            .await
+            .unwrap();
+        vfs.open(&mut h, OpenFlags::read_only()).await.unwrap();
+        let data = vfs.read(&h, 0, 4096).await.unwrap();
+        vfs.clunk(&mut h).await.unwrap();
+        if data == remote_text.as_bytes() {
+            updated = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        updated,
+        "remote push should refresh cached record content in-place"
+    );
+    let status3 = read_status_json(&vfs, &root).await.unwrap();
+    assert_eq!(status3["cache"]["misses"].as_u64(), Some(0));
+}
+
+#[tokio::test]
+async fn vfs_ctl_events_streams_remote_and_local_changes() {
+    use std::time::Duration;
+
+    let replica = MockReplica::demo();
+    let client = replica.connect().await.unwrap();
+    let vfs = MdbaseVfs::new(client).await.unwrap();
+    let root = vfs.attach("").unwrap();
+
+    // Verify /ctl/events is listed in /ctl
+    let ctl_dir = walk_path(&vfs, &root, &["ctl"]).await.unwrap();
+    let ctl_entries = vfs.readdir(&ctl_dir).await.unwrap();
+    assert!(ctl_entries.iter().any(|e| e.name == "events"));
+
+    // Open /ctl/events and spawn a blocking reader before any change occurs.
+    let mut events = walk_path(&vfs, &root, &["ctl", "events"]).await.unwrap();
+    vfs.open(&mut events, OpenFlags::read_only()).await.unwrap();
+
+    let vfs_reader = vfs.clone();
+    let reader_task = tokio::spawn(async move {
+        let bytes = vfs_reader.read(&events, 0, 4096).await.unwrap();
+        (events, bytes)
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    replica
+        .put_record_external(
+            "notes/remote_evt.md",
+            "---\ntitle: Remote\n---\nPushed event\n",
+        )
+        .await;
+
+    let (mut events, chunk) = tokio::time::timeout(Duration::from_secs(2), reader_task)
+        .await
+        .expect("blocking /ctl/events read should unblock on remote change")
+        .unwrap();
+    let text = String::from_utf8(chunk).unwrap();
+    let first_line = text
+        .lines()
+        .next()
+        .expect("expected at least one NDJSON line");
+    let ev: serde_json::Value = serde_json::from_str(first_line).unwrap();
+    assert_eq!(ev["kind"].as_str(), Some("put"));
+    assert_eq!(ev["path"].as_str(), Some("notes/remote_evt.md"));
+    assert_eq!(ev["entity"].as_str(), Some("record"));
+    assert_eq!(ev["source"].as_str(), Some("remote"));
+    assert!(ev["view_gen"].as_u64().unwrap_or(0) > 0);
+
+    // Local create + unlink should also emit NDJSON events on the same stream.
+    let mut notes_dir = walk_path(&vfs, &root, &["raw", "notes"]).await.unwrap();
+    vfs.create(
+        &mut notes_dir,
+        "local_evt.md",
+        OpenFlags::read_write().with_truncate(true),
+        0o644,
+    )
+    .await
+    .unwrap();
+    vfs.write(&mut notes_dir, 0, b"---\ntitle: Local\n---\nHi\n")
+        .await
+        .unwrap();
+    vfs.clunk(&mut notes_dir).await.unwrap();
+
+    let notes_dir = walk_path(&vfs, &root, &["raw", "notes"]).await.unwrap();
+    vfs.unlink(&notes_dir, "local_evt.md", false).await.unwrap();
+
+    let mut seen_local_put = false;
+    let mut seen_local_remove = false;
+    for _ in 0..8 {
+        let chunk = tokio::time::timeout(Duration::from_secs(2), vfs.read(&events, 0, 4096))
+            .await
+            .expect("expected local events on /ctl/events")
+            .unwrap();
+        let batch = String::from_utf8(chunk).unwrap();
+        for line in batch.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            // Replicas echo our own submits on the `changes` push stream, so whichever
+            // (receipt or push) arrives first deduplicates the other.
+            if v["path"].as_str() == Some("notes/local_evt.md")
+                && matches!(v["source"].as_str(), Some("local" | "remote"))
+            {
+                if v["kind"].as_str() == Some("put") {
+                    seen_local_put = true;
+                } else if v["kind"].as_str() == Some("remove") {
+                    seen_local_remove = true;
+                }
+            }
+        }
+        if seen_local_put && seen_local_remove {
+            break;
+        }
+    }
+    assert!(seen_local_put, "expected local put event");
+    assert!(seen_local_remove, "expected local remove event");
+    vfs.clunk(&mut events).await.unwrap();
+}

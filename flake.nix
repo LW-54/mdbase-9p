@@ -175,6 +175,7 @@
                   echo ""
                   echo "Next:"
                   echo "  yazi $mnt/raw       # browse & edit collection files"
+                  echo "  mdbase-events       # stream live /ctl/events NDJSON changes"
                   echo "  mdbase-logs         # tail live sync logs"
                   echo "  mdbase-status       # inspect /ctl/status and /ctl/errors"
                   echo "  mdbase-umount       # unmount and stop mdbase-9p"
@@ -257,6 +258,20 @@
                   exec tail -n 50 -f "$log"
                 '';
               };
+
+              mdbaseEvents = pkgs.writeShellApplication {
+                name = "mdbase-events";
+                runtimeInputs = [ pkgs.coreutils ];
+                text = ''
+                  set -euo pipefail
+                  mnt="''${1:-/tmp/mdbase-mnt}"
+                  if [ ! -e "$mnt/ctl/events" ]; then
+                    echo "Not mounted at $mnt (missing $mnt/ctl/events). Run: mdbase-mount [collection]" >&2
+                    exit 1
+                  fi
+                  exec cat "$mnt/ctl/events"
+                '';
+              };
             in
             pkgs.mkShellNoCC {
               name = "mdbase-9p-test";
@@ -271,6 +286,7 @@
                 mdbaseUmount
                 mdbaseStatus
                 mdbaseLogs
+                mdbaseEvents
               ];
               shellHook = ''
                 cat <<'EOF'
@@ -280,6 +296,7 @@ Quick start:
   mdbase-9p collections                 # list connected collections
   mdbase-mount [alias|--mock] [dir]     # serve + mount 9P (default dir: /tmp/mdbase-mnt)
   yazi /tmp/mdbase-mnt/raw              # browse, edit, rename, create, delete notes
+  mdbase-events                         # stream live /ctl/events NDJSON changes
   mdbase-status                         # inspect /ctl/status, /ctl/errors, /ctl/rejected
   mdbase-logs                           # watch live sync logs
   mdbase-umount                         # unmount and stop mdbase-9p

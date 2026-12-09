@@ -14,6 +14,7 @@ pub mod staging;
 pub mod types;
 pub mod vfs;
 
+pub use cache::{VfsEvent, VfsEventKind};
 pub use error::{Result, VfsError};
 pub use qid::{Qid, QidKind};
 pub use types::{DirEntry, EntryAttr, FsStats, OpenAccess, OpenFlags, SetAttr};

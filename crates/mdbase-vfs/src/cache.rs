@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use mdbase_connect_client::CollectionClient;
 use mdbase_connect_client::error::Result;
@@ -9,6 +10,13 @@ use mdbase_connect_client::types::{
     RecordView, ResourceView, Value,
 };
 use tokio::sync::RwLock;
+
+/// Default periodic live-sync catch-up and keepalive poll interval.
+///
+/// Hosted cloud-copy Workers do not receive pushes from the log and hibernate when idle;
+/// a lightweight `changes(cursor, watch: true)` heartbeat keeps external edits arriving promptly
+/// and detects/recovers disconnected sessions.
+pub const DEFAULT_SYNC_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct RecordMeta {
@@ -131,57 +139,161 @@ pub struct CollectionCache {
 }
 
 impl CollectionCache {
-    /// Initialize cache, subscribe to live change pushes, and perform initial sync.
+    /// Initialize cache, subscribe to live change pushes, and perform initial sync
+    /// using [`DEFAULT_SYNC_POLL_INTERVAL`].
     ///
     /// # Errors
     /// Returns an error if describing, listing, or querying the collection fails.
     pub async fn initialize(client: Arc<CollectionClient>) -> Result<Arc<Self>> {
+        Self::initialize_with_poll_interval(client, Some(DEFAULT_SYNC_POLL_INTERVAL)).await
+    }
+
+    /// Initialize cache with a custom periodic sync poll interval (`None` disables periodic polling).
+    ///
+    /// # Errors
+    /// Returns an error if describing, listing, or querying the collection fails.
+    pub async fn initialize_with_poll_interval(
+        client: Arc<CollectionClient>,
+        poll_interval: Option<Duration>,
+    ) -> Result<Arc<Self>> {
         let cache = Arc::new(Self {
             client: client.clone(),
             inner: RwLock::new(CacheInner::default()),
             view_gen: AtomicU64::new(1),
         });
 
-        // Subscribe to push stream BEFORE hydrating so no push is missed.
+        // Subscribe to push stream and register live watcher BEFORE hydrating so no change is missed.
         let mut push_rx = client.subscribe_pushes();
+        let initial_watch = client.changes(None, None, true).await?;
+        cache.inner.write().await.cursor = Some(initial_watch.cursor);
         cache.resync().await?;
-        let changes_page = client.changes(None, None, true).await?;
-        cache.inner.write().await.cursor = Some(changes_page.cursor);
+        // Drain any incremental changes that landed while `resync` was running.
+        let _ = cache.poll_changes().await;
 
         let weak = Arc::downgrade(&cache);
         tokio::spawn(async move {
+            let mut ticker = poll_interval.map(|d| {
+                let mut iv = tokio::time::interval(d);
+                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                iv
+            });
+            // Consume the immediate first tick so we wait one full interval before polling.
+            if let Some(iv) = ticker.as_mut() {
+                iv.tick().await;
+            }
+
             loop {
-                match push_rx.recv().await {
-                    Ok(push) if push.kind == "changes" => {
+                tokio::select! {
+                    recv = push_rx.recv() => {
                         let Some(cache) = weak.upgrade() else {
                             break;
                         };
-                        match mdbase_connect_client::types::ChangesPage::from_cbor(&push.payload) {
-                            Ok(page) => {
-                                if let Err(e) = cache.apply_changes_page(page).await {
-                                    tracing::warn!(error = %e, "failed applying changes push");
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "failed decoding changes push");
-                            }
+                        if !cache.handle_push_recv(recv).await {
+                            break;
                         }
                     }
-                    Ok(push) if push.kind == "closed" => break,
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(skipped = n, "changes broadcast lagged; resyncing");
+                    () = async {
+                        match ticker.as_mut() {
+                            Some(iv) => {
+                                iv.tick().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
                         let Some(cache) = weak.upgrade() else {
                             break;
                         };
-                        let _ = cache.resync().await;
+                        if !cache.handle_poll_tick().await {
+                            break;
+                        }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
 
         Ok(cache)
+    }
+
+    async fn handle_push_recv(
+        &self,
+        recv: std::result::Result<
+            mdbase_connect_client::types::ClientPush,
+            tokio::sync::broadcast::error::RecvError,
+        >,
+    ) -> bool {
+        match recv {
+            Ok(push) if push.kind == "changes" => {
+                match mdbase_connect_client::types::ChangesPage::from_cbor(&push.payload) {
+                    Ok(page) => {
+                        if !page.changes.is_empty() || page.reset {
+                            tracing::info!(
+                                count = page.changes.len(),
+                                reset = page.reset,
+                                "received live changes push from mdbase"
+                            );
+                        }
+                        if let Err(e) = self.apply_changes_page(page).await {
+                            tracing::warn!(error = %e, "failed applying changes push");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed decoding changes push");
+                    }
+                }
+                true
+            }
+            Ok(push) if push.kind == "reconnected" => {
+                tracing::info!(
+                    "session reconnected; resyncing cache and re-registering live watch"
+                );
+                if let Err(e) = self.resync_and_rewatch().await {
+                    tracing::warn!(error = %e, "failed resyncing after reconnect");
+                }
+                true
+            }
+            Ok(push) if push.kind == "closed" || push.kind == "disconnected" => {
+                if !self.client.can_reconnect() {
+                    tracing::info!(
+                        kind = %push.kind,
+                        "session ended (no reconnect connector configured)"
+                    );
+                    return false;
+                }
+                tracing::warn!(kind = %push.kind, "session disconnected; attempting auto-reconnect");
+                if let Err(e) = self.client.ensure_connected().await {
+                    tracing::warn!(
+                        error = %e,
+                        "immediate reconnect failed; will retry on next sync tick"
+                    );
+                }
+                true
+            }
+            Ok(_) => true,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!(skipped = n, "changes broadcast lagged; resyncing");
+                if let Err(e) = self.resync_and_rewatch().await {
+                    tracing::warn!(error = %e, "failed resyncing after lag");
+                }
+                true
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
+        }
+    }
+
+    async fn handle_poll_tick(&self) -> bool {
+        if self.client.is_closed().await {
+            if self.client.can_reconnect() {
+                if let Err(e) = self.client.ensure_connected().await {
+                    tracing::warn!(error = %e, "periodic reconnect attempt failed");
+                }
+                return true;
+            }
+            return false;
+        }
+        if let Err(e) = self.poll_changes().await {
+            tracing::debug!(error = %e, "periodic live-sync poll failed");
+        }
+        true
     }
 
     /// Perform a full snapshot resync of records, files, and resources.
@@ -246,6 +358,44 @@ impl CollectionCache {
         Ok(())
     }
 
+    /// Re-register the live changes watcher and resync collection state.
+    ///
+    /// # Errors
+    /// Returns an error if `changes` or `resync` fails.
+    pub async fn resync_and_rewatch(&self) -> Result<()> {
+        let watch_page = self.client.changes(None, None, true).await?;
+        self.inner.write().await.cursor = Some(watch_page.cursor);
+        self.resync().await?;
+        let _ = self.poll_changes().await;
+        Ok(())
+    }
+
+    /// Poll incremental changes since the last cursor while keeping `watch: true` active.
+    ///
+    /// # Errors
+    /// Returns an error if the `changes` RPC or change application fails.
+    pub async fn poll_changes(&self) -> Result<usize> {
+        let cursor = self.inner.read().await.cursor.clone();
+        let page = self.client.changes(cursor.as_deref(), None, true).await?;
+        let count = page.changes.len();
+        if count > 0 || page.reset {
+            tracing::info!(
+                count,
+                reset = page.reset,
+                "applied live changes from mdbase sync poll"
+            );
+            self.apply_changes_page(page).await?;
+        } else {
+            self.inner.write().await.cursor = Some(page.cursor);
+        }
+        Ok(count)
+    }
+
+    /// Return the latest known change-feed cursor, if initialized.
+    pub async fn cursor(&self) -> Option<String> {
+        self.inner.read().await.cursor.clone()
+    }
+
     async fn apply_changes_page(
         &self,
         page: mdbase_connect_client::types::ChangesPage,
@@ -281,8 +431,16 @@ impl CollectionCache {
             }
             ChangeKind::Put => match change.entity {
                 Some(ChangeEntity::File) => {
-                    if let Ok(f) = self.client.get_file(RecordTarget::Id(change.id)).await {
-                        self.upsert_file(&f).await;
+                    match self.client.get_file(RecordTarget::Id(change.id)).await {
+                        Ok(f) => self.upsert_file(&f).await,
+                        Err(e) => {
+                            tracing::warn!(
+                                path = %change.path,
+                                id = %change.id.to_uuid_string(),
+                                error = %e,
+                                "failed fetching updated file during live sync"
+                            );
+                        }
                     }
                 }
                 Some(ChangeEntity::Record) | None => {
@@ -292,10 +450,22 @@ impl CollectionCache {
                         document: Some(true),
                         diagnostics: None,
                     };
-                    if let Ok(r) = self.client.get(RecordTarget::Id(change.id), inc).await {
-                        self.upsert_record(&r).await;
-                    } else if let Ok(f) = self.client.get_file(RecordTarget::Id(change.id)).await {
-                        self.upsert_file(&f).await;
+                    match self.client.get(RecordTarget::Id(change.id), inc).await {
+                        Ok(r) => self.upsert_record(&r).await,
+                        Err(rec_err) => {
+                            match self.client.get_file(RecordTarget::Id(change.id)).await {
+                                Ok(f) => self.upsert_file(&f).await,
+                                Err(file_err) => {
+                                    tracing::warn!(
+                                        path = %change.path,
+                                        id = %change.id.to_uuid_string(),
+                                        record_error = %rec_err,
+                                        file_error = %file_err,
+                                        "failed fetching updated entry during live sync"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             },

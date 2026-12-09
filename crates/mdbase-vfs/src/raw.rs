@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,6 +9,7 @@ use mdbase_connect_client::types::{
     ReceiptState, RecordTarget, Rename, ResourceDelete, ResourcePut, ResourceState, ResourceView,
     SubmitParams, Text, WaitFor, new_uuid_v7, sha256_hash,
 };
+use tokio::sync::RwLock;
 
 use crate::cache::{CachedEntry, CollectionCache};
 use crate::ctl::CtlState;
@@ -47,6 +48,7 @@ pub struct RawNamespace {
     cache: Arc<CollectionCache>,
     ctl: Arc<CtlState>,
     staging: StagingStore,
+    pending_truncates: RwLock<BTreeSet<String>>,
 }
 
 struct CommitContext<'a> {
@@ -56,6 +58,16 @@ struct CommitContext<'a> {
     id: Option<B16>,
     base_revision: Option<B32>,
     base_doc: Option<String>,
+    record_validation_errors: bool,
+}
+
+const fn include_document() -> Include {
+    Include {
+        effective: None,
+        body: None,
+        document: Some(true),
+        diagnostics: None,
+    }
 }
 
 fn submit_confirmed_params(ops: Vec<Op>, include: Option<Include>) -> SubmitParams {
@@ -87,6 +99,7 @@ impl RawNamespace {
             cache,
             ctl,
             staging: StagingStore::new(),
+            pending_truncates: RwLock::new(BTreeSet::new()),
         }
     }
 
@@ -128,6 +141,25 @@ impl RawNamespace {
         }
     }
 
+    async fn record_write_rejection(
+        &self,
+        ctx: &CommitContext<'_>,
+        op_label: &str,
+        err: &MdbaseError,
+        data: &[u8],
+    ) {
+        if ctx.record_validation_errors || !err.is_invalid_record() {
+            tracing::warn!(
+                path = %ctx.path,
+                op = op_label,
+                error = %err,
+                "mdbase rejected write (saved to /ctl/rejected)"
+            );
+            self.ctl.record_error(ctx.path, op_label, err).await;
+            self.ctl.save_rejected(ctx.path, data.to_vec()).await;
+        }
+    }
+
     async fn commit_record(
         &self,
         ctx: CommitContext<'_>,
@@ -158,9 +190,9 @@ impl RawNamespace {
         } else {
             Op::Document(Document {
                 id: rec_id,
-                base: ctx.base_doc.map(|b| DocVersion {
+                base: ctx.base_doc.as_ref().map(|b| DocVersion {
                     path: ctx.path.to_owned(),
-                    doc: Text::Inline(b),
+                    doc: Text::Inline(b.clone()),
                 }),
                 new: Some(DocVersion {
                     path: ctx.path.to_owned(),
@@ -170,21 +202,16 @@ impl RawNamespace {
             })
         };
 
-        let include_doc = Some(Include {
-            effective: None,
-            body: None,
-            document: Some(true),
-            diagnostics: None,
-        });
+        let include_doc = Some(include_document());
         let receipts = match self
             .client
-            .submit(submit_confirmed_params(vec![op], include_doc.clone()))
+            .submit(submit_confirmed_params(vec![op], include_doc))
             .await
         {
             Ok(r) => r,
             Err(e) => {
-                self.ctl.record_error(ctx.path, "submit_record", &e).await;
-                self.ctl.save_rejected(ctx.path, data.to_vec()).await;
+                self.record_write_rejection(&ctx, "submit_record", &e, data)
+                    .await;
                 return Err(map_mdbase_err(&e));
             }
         };
@@ -199,10 +226,19 @@ impl RawNamespace {
                 || MdbaseError::Wire("mutation rejected".into()),
                 MdbaseError::from_problem,
             );
-            self.ctl.record_error(ctx.path, "submit_record", &err).await;
-            self.ctl.save_rejected(ctx.path, data.to_vec()).await;
+            self.record_write_rejection(&ctx, "submit_record", &err, data)
+                .await;
             return Err(map_mdbase_err(&err));
         }
+
+        tracing::info!(
+            path = %ctx.path,
+            is_new = ctx.is_new,
+            state = ?receipt.state,
+            seq = ?receipt.seq,
+            bytes = data.len(),
+            "synced record to mdbase"
+        );
 
         if let Some(view) = receipt.records.and_then(|mut v| v.pop()) {
             let out_id = view.id;
@@ -211,15 +247,7 @@ impl RawNamespace {
             Ok((Some(out_id), Some(out_rev)))
         } else if let Ok(view) = self
             .client
-            .get(
-                RecordTarget::Id(rec_id),
-                Include {
-                    effective: None,
-                    body: None,
-                    document: Some(true),
-                    diagnostics: None,
-                },
-            )
+            .get(RecordTarget::Id(rec_id), include_document())
             .await
         {
             let out_id = view.id;
@@ -260,24 +288,48 @@ impl RawNamespace {
         {
             Ok(r) => r,
             Err(e) => {
-                self.ctl.record_error(ctx.path, "submit_resource", &e).await;
-                self.ctl.save_rejected(ctx.path, data.to_vec()).await;
+                if ctx.record_validation_errors || !e.is_invalid_record() {
+                    tracing::warn!(
+                        path = %ctx.path,
+                        error = %e,
+                        "mdbase rejected resource write (saved to /ctl/rejected)"
+                    );
+                    self.ctl.record_error(ctx.path, "submit_resource", &e).await;
+                    self.ctl.save_rejected(ctx.path, data.to_vec()).await;
+                }
                 return Err(map_mdbase_err(&e));
             }
         };
-        if let Some(receipt) = receipts.into_iter().next()
-            && receipt.state == ReceiptState::Rejected
+        let receipt = receipts.into_iter().next();
+        if let Some(ref r) = receipt
+            && r.state == ReceiptState::Rejected
         {
-            let err = receipt.problem.map_or_else(
+            let err = r.problem.clone().map_or_else(
                 || MdbaseError::Wire("resource write rejected".into()),
                 MdbaseError::from_problem,
             );
-            self.ctl
-                .record_error(ctx.path, "submit_resource", &err)
-                .await;
-            self.ctl.save_rejected(ctx.path, data.to_vec()).await;
+            if ctx.record_validation_errors || !err.is_invalid_record() {
+                tracing::warn!(
+                    path = %ctx.path,
+                    error = %err,
+                    "mdbase rejected resource mutation (saved to /ctl/rejected)"
+                );
+                self.ctl
+                    .record_error(ctx.path, "submit_resource", &err)
+                    .await;
+                self.ctl.save_rejected(ctx.path, data.to_vec()).await;
+            }
             return Err(map_mdbase_err(&err));
         }
+
+        tracing::info!(
+            path = %ctx.path,
+            is_new = ctx.is_new,
+            state = ?receipt.as_ref().map(|r| r.state),
+            seq = ?receipt.as_ref().and_then(|r| r.seq),
+            bytes = data.len(),
+            "synced resource to mdbase"
+        );
 
         let rev = sha256_hash(doc.as_bytes());
         self.cache
@@ -309,6 +361,11 @@ impl RawNamespace {
         let receipt = match self.client.upload_file(ctx.path, data, replace).await {
             Ok(r) => r,
             Err(e) => {
+                tracing::warn!(
+                    path = %ctx.path,
+                    error = %e,
+                    "mdbase rejected file upload (saved to /ctl/rejected)"
+                );
                 self.ctl.record_error(ctx.path, "upload_file", &e).await;
                 self.ctl.save_rejected(ctx.path, data.to_vec()).await;
                 return Err(map_mdbase_err(&e));
@@ -319,10 +376,24 @@ impl RawNamespace {
                 || MdbaseError::Wire("file upload rejected".into()),
                 MdbaseError::from_problem,
             );
+            tracing::warn!(
+                path = %ctx.path,
+                error = %err,
+                "mdbase rejected file upload receipt (saved to /ctl/rejected)"
+            );
             self.ctl.record_error(ctx.path, "upload_file", &err).await;
             self.ctl.save_rejected(ctx.path, data.to_vec()).await;
             return Err(map_mdbase_err(&err));
         }
+
+        tracing::info!(
+            path = %ctx.path,
+            is_new = ctx.is_new,
+            state = ?receipt.state,
+            seq = ?receipt.seq,
+            bytes = data.len(),
+            "synced file to mdbase"
+        );
 
         if let Ok(view) = self.client.get_file(ctx.path).await {
             let out_id = view.id;
@@ -437,12 +508,37 @@ impl RawNamespace {
             self.staging.write(old_path, 0, &staged.data).await;
             return Err(VfsError::IsDir);
         }
+        self.pending_truncates.write().await.remove(new_path);
         let existing = self.cache.lookup(new_path).await;
-        let (kind, is_new, id, base_revision) = match existing {
-            Some(CachedEntry::Record(m)) => (RawKind::Record, false, Some(m.id), Some(m.revision)),
-            Some(CachedEntry::Resource(m)) => (RawKind::Resource, false, None, Some(m.revision)),
-            Some(CachedEntry::File(m)) => (RawKind::File, false, Some(m.id), Some(m.revision)),
-            None => (Self::classify_new_path(new_path), true, None, None),
+        let (kind, is_new, id, base_revision, base_doc) = match existing {
+            Some(CachedEntry::Record(m)) => {
+                // Fetch current document so `Op::Document` includes `base` (classified as
+                // `records.edit` with 3-way merge rather than `records.create`).
+                let (rev, doc) = match self
+                    .client
+                    .get(
+                        RecordTarget::Id(m.id),
+                        Include {
+                            effective: None,
+                            body: None,
+                            document: Some(true),
+                            diagnostics: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(view) => (view.revision, view.document),
+                    Err(_) => (m.revision, None),
+                };
+                (RawKind::Record, false, Some(m.id), Some(rev), doc)
+            }
+            Some(CachedEntry::Resource(m)) => {
+                (RawKind::Resource, false, None, Some(m.revision), None)
+            }
+            Some(CachedEntry::File(m)) => {
+                (RawKind::File, false, Some(m.id), Some(m.revision), None)
+            }
+            None => (Self::classify_new_path(new_path), true, None, None, None),
         };
         self.commit_bytes(
             CommitContext {
@@ -451,7 +547,8 @@ impl RawNamespace {
                 is_new,
                 id,
                 base_revision,
-                base_doc: None,
+                base_doc,
+                record_validation_errors: true,
             },
             &staged.data,
         )
@@ -463,6 +560,15 @@ impl RawNamespace {
         if self.cache.is_dir(new_path).await {
             return Err(VfsError::IsDir);
         }
+        self.pending_truncates.write().await.remove(old_path);
+        self.pending_truncates.write().await.remove(new_path);
+
+        if let Some(dest_entry) = self.cache.lookup(new_path).await {
+            return self
+                .rename_overwrite(entry, dest_entry, old_path, new_path)
+                .await;
+        }
+
         match entry {
             CachedEntry::Record(meta) => {
                 let op = Op::Rename(Rename {
@@ -484,6 +590,7 @@ impl RawNamespace {
                     .await
                     .map_err(|e| map_mdbase_err(&e))?;
                 check_receipts(receipts, &self.ctl, old_path, "rename").await?;
+                tracing::info!(from = %old_path, to = %new_path, "synced record rename to mdbase");
                 self.cache.remove_path(old_path, true).await;
                 if let Ok(rec) = self
                     .client
@@ -515,15 +622,135 @@ impl RawNamespace {
                     .await
                     .map_err(|e| map_mdbase_err(&e))?;
                 check_receipts(receipts, &self.ctl, old_path, "file_move").await?;
+                tracing::info!(from = %old_path, to = %new_path, "synced file move to mdbase");
                 self.cache.remove_path(old_path, true).await;
                 if let Ok(f) = self.client.get_file(RecordTarget::Id(meta.id)).await {
                     self.cache.upsert_file(&f).await;
                 }
             }
             CachedEntry::Resource(meta) => {
-                self.rename_resource_entry(meta.revision, old_path, new_path)
+                self.rename_resource_entry(meta.revision, old_path, new_path, None)
                     .await?;
             }
+        }
+        Ok(())
+    }
+
+    async fn rename_overwrite(
+        &self,
+        src: CachedEntry,
+        dst: CachedEntry,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<()> {
+        match (src, dst) {
+            (CachedEntry::Record(src_meta), CachedEntry::Record(dst_meta)) => {
+                self.rename_overwrite_record(src_meta.id, dst_meta.id, old_path, new_path)
+                    .await
+            }
+            (CachedEntry::Resource(src_meta), CachedEntry::Resource(dst_meta)) => {
+                self.rename_resource_entry(
+                    src_meta.revision,
+                    old_path,
+                    new_path,
+                    Some(dst_meta.revision),
+                )
+                .await
+            }
+            (CachedEntry::File(src_meta), CachedEntry::File(dst_meta)) => {
+                let (_, bytes) = self
+                    .client
+                    .read_file(RecordTarget::Id(src_meta.id), None, None)
+                    .await
+                    .map_err(|e| map_mdbase_err(&e))?;
+                self.commit_file(
+                    CommitContext {
+                        path: new_path,
+                        kind: RawKind::File,
+                        is_new: false,
+                        id: Some(dst_meta.id),
+                        base_revision: Some(dst_meta.revision),
+                        base_doc: None,
+                        record_validation_errors: true,
+                    },
+                    &bytes,
+                )
+                .await?;
+                let del_op = Op::FileDelete(FileDelete {
+                    id: src_meta.id,
+                    if_revision: Some(src_meta.revision),
+                    base: None,
+                });
+                let receipts = self
+                    .client
+                    .submit(submit_confirmed_params(vec![del_op], None))
+                    .await
+                    .map_err(|e| map_mdbase_err(&e))?;
+                check_receipts(receipts, &self.ctl, old_path, "file_delete").await?;
+                self.cache.remove_path(old_path, true).await;
+                Ok(())
+            }
+            _ => Err(VfsError::AlreadyExists),
+        }
+    }
+
+    async fn rename_overwrite_record(
+        &self,
+        src_id: B16,
+        dst_id: B16,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<()> {
+        let inc = Include {
+            effective: None,
+            body: None,
+            document: Some(true),
+            diagnostics: None,
+        };
+        let src_view = self
+            .client
+            .get(RecordTarget::Id(src_id), inc.clone())
+            .await
+            .map_err(|e| map_mdbase_err(&e))?;
+        let dst_view = self
+            .client
+            .get(RecordTarget::Id(dst_id), inc.clone())
+            .await
+            .map_err(|e| map_mdbase_err(&e))?;
+        let new_doc = src_view.document.unwrap_or_default();
+        let ops = vec![
+            Op::Document(Document {
+                id: dst_view.id,
+                base: dst_view.document.map(|b| DocVersion {
+                    path: new_path.to_owned(),
+                    doc: Text::Inline(b),
+                }),
+                new: Some(DocVersion {
+                    path: new_path.to_owned(),
+                    doc: Text::Inline(new_doc),
+                }),
+                if_revision: Some(dst_view.revision),
+            }),
+            Op::Delete(Delete {
+                id: src_view.id,
+                base_revision: Some(src_view.revision),
+                if_revision: Some(src_view.revision),
+            }),
+        ];
+        let receipts = self
+            .client
+            .submit(submit_confirmed_params(ops, Some(inc.clone())))
+            .await
+            .map_err(|e| map_mdbase_err(&e))?;
+        check_receipts(receipts, &self.ctl, new_path, "rename_overwrite").await?;
+        tracing::info!(
+            from = %old_path,
+            to = %new_path,
+            "synced record overwrite rename to mdbase"
+        );
+        self.cache.remove_path(old_path, true).await;
+        if let Ok(rec) = self.client.get(RecordTarget::Id(dst_view.id), inc).await {
+            self.cache.upsert_record(&rec).await;
         }
         Ok(())
     }
@@ -533,6 +760,7 @@ impl RawNamespace {
         revision: B32,
         old_path: &str,
         new_path: &str,
+        dest_base_revision: Option<B32>,
     ) -> Result<()> {
         let res = self
             .client
@@ -544,8 +772,12 @@ impl RawNamespace {
             Op::ResourcePut(ResourcePut {
                 path: new_path.to_owned(),
                 doc: Text::Inline(text.clone()),
-                base_revision: None,
-                must_not_exist: Some(true),
+                base_revision: dest_base_revision,
+                must_not_exist: if dest_base_revision.is_some() {
+                    None
+                } else {
+                    Some(true)
+                },
             }),
             Op::ResourceDelete(ResourceDelete {
                 path: old_path.to_owned(),
@@ -558,6 +790,7 @@ impl RawNamespace {
             .await
             .map_err(|e| map_mdbase_err(&e))?;
         check_receipts(receipts, &self.ctl, old_path, "resource_rename").await?;
+        tracing::info!(from = %old_path, to = %new_path, "synced resource rename to mdbase");
         self.cache.remove_path(old_path, true).await;
         self.cache
             .upsert_resource(&ResourceView {
@@ -733,7 +966,11 @@ impl Namespace for RawNamespace {
             });
         }
         if let Some(entry) = self.cache.lookup(rel_path).await {
-            return Ok(Self::entry_to_attr(&entry));
+            let mut attr = Self::entry_to_attr(&entry);
+            if self.pending_truncates.read().await.contains(rel_path) {
+                attr.size = 0;
+            }
+            return Ok(attr);
         }
         if self.cache.is_dir(rel_path).await {
             return Ok(EntryAttr {
@@ -787,7 +1024,8 @@ impl Namespace for RawNamespace {
             return Ok(());
         }
 
-        // Unopened fid truncate (e.g. `truncate -s 0 path`): load current, resize, commit immediately.
+        // Unopened fid truncate (e.g. `truncate -s 0 path` or Linux 9P `open(O_WRONLY|O_TRUNC)`
+        // sending `TSetAttr(size=0)` before `Tlopen`+`TWrite`).
         let (_, OpenHandle::Raw(mut state)) = self
             .open(
                 rel_path,
@@ -812,18 +1050,39 @@ impl Namespace for RawNamespace {
             let size = usize::try_from(new_size)
                 .map_err(|_| VfsError::InvalidInput("size overflow".into()))?;
             data.resize(size, 0);
-            self.commit_bytes(
-                CommitContext {
-                    path: &path,
-                    kind,
-                    is_new,
-                    id,
-                    base_revision,
-                    base_doc,
-                },
-                data,
-            )
-            .await?;
+            let commit_res = self
+                .commit_bytes(
+                    CommitContext {
+                        path: &path,
+                        kind,
+                        is_new,
+                        id,
+                        base_revision,
+                        base_doc,
+                        // Do not pollute /ctl/errors if an empty truncate fails schema validation
+                        // ahead of an immediate O_TRUNC write.
+                        record_validation_errors: new_size != 0,
+                    },
+                    data,
+                )
+                .await;
+            match commit_res {
+                Ok(_) => {
+                    self.pending_truncates.write().await.remove(rel_path);
+                }
+                Err(VfsError::ValidationFailed(_)) if new_size == 0 => {
+                    // Defer truncation until the caller opens & writes valid content (e.g. `echo ... > note.md`).
+                    tracing::debug!(
+                        path = %rel_path,
+                        "empty truncate rejected by schema validation; deferring truncation until next open/write"
+                    );
+                    self.pending_truncates
+                        .write()
+                        .await
+                        .insert(rel_path.to_owned());
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -900,6 +1159,9 @@ impl Namespace for RawNamespace {
             ));
         }
 
+        let was_pending_trunc = self.pending_truncates.write().await.remove(rel_path);
+        let truncate = flags.truncate || was_pending_trunc;
+
         let entry = self
             .cache
             .lookup(rel_path)
@@ -907,12 +1169,9 @@ impl Namespace for RawNamespace {
             .ok_or(VfsError::NotFound)?;
         let qid = qid_file("raw", &entry.qid_key(), entry.version());
         let state = match entry {
-            CachedEntry::Record(meta) => self.open_record_buffer(meta.id, flags.truncate).await?,
-            CachedEntry::Resource(meta) => {
-                self.open_resource_buffer(&meta.path, flags.truncate)
-                    .await?
-            }
-            CachedEntry::File(meta) => self.open_file_buffer(meta.id, flags.truncate).await?,
+            CachedEntry::Record(meta) => self.open_record_buffer(meta.id, truncate).await?,
+            CachedEntry::Resource(meta) => self.open_resource_buffer(&meta.path, truncate).await?,
+            CachedEntry::File(meta) => self.open_file_buffer(meta.id, truncate).await?,
         };
         Ok((qid, OpenHandle::Raw(state)))
     }
@@ -1060,10 +1319,12 @@ impl Namespace for RawNamespace {
                             id: *id,
                             base_revision: *base_revision,
                             base_doc: base_doc.clone(),
+                            record_validation_errors: true,
                         },
                         data,
                     )
                     .await?;
+                self.pending_truncates.write().await.remove(path.as_str());
                 *is_new = false;
                 if new_id.is_some() {
                     *id = new_id;
@@ -1080,7 +1341,14 @@ impl Namespace for RawNamespace {
 
     async fn clunk(&self, rel_path: &str, mut handle: OpenHandle) -> Result<()> {
         // Flush any dirty writes on close if client did not explicitly fsync.
-        let _ = self.fsync(rel_path, &mut handle).await;
+        if let Err(err) = self.fsync(rel_path, &mut handle).await {
+            tracing::warn!(
+                path = %rel_path,
+                error = %err,
+                "failed to sync buffered write to mdbase on close (inspect /ctl/errors and /ctl/rejected)"
+            );
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1116,6 +1384,7 @@ impl Namespace for RawNamespace {
 
     async fn unlink(&self, rel_dir: &str, name: &str, is_dir: bool) -> Result<()> {
         let full = join_rel(rel_dir, name);
+        self.pending_truncates.write().await.remove(&full);
         if self.staging.contains(&full).await {
             if is_dir {
                 return Err(VfsError::NotDir);
@@ -1161,6 +1430,7 @@ impl Namespace for RawNamespace {
             .await
             .map_err(|e| map_mdbase_err(&e))?;
         check_receipts(receipts, &self.ctl, &full, "unlink").await?;
+        tracing::info!(path = %full, "synced delete to mdbase");
         self.cache.remove_path(&full, true).await;
         Ok(())
     }

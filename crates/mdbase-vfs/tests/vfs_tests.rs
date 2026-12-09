@@ -245,4 +245,147 @@ async fn vfs_live_changes_push_updates_cache_and_ctl_status() {
     let status_json: serde_json::Value =
         serde_json::from_slice(&vfs.read(&status_file, 0, 8192).await.unwrap()).unwrap();
     assert_eq!(status_json["cache"]["records"].as_u64(), Some(3));
+    assert_eq!(status_json["connected"].as_bool(), Some(true));
+}
+
+#[tokio::test]
+async fn vfs_auto_reconnects_and_syncs_after_session_drop() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use mdbase_connect_client::{CollectionClient, ConnectedSession, SessionConnector};
+    use tokio::sync::{Mutex, oneshot};
+
+    struct KillableMockConnector {
+        replica: MockReplica,
+        kill_switches: Mutex<Vec<oneshot::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionConnector for KillableMockConnector {
+        async fn connect(&self) -> mdbase_connect_client::Result<ConnectedSession> {
+            let (session, kill_tx) = self.replica.connect_session_with_kill_switch().await;
+            self.kill_switches.lock().await.push(kill_tx);
+            Ok(session)
+        }
+    }
+
+    let replica = MockReplica::demo();
+    let connector = Arc::new(KillableMockConnector {
+        replica: replica.clone(),
+        kill_switches: Mutex::new(Vec::new()),
+    });
+    let client = CollectionClient::connect_with_connector(connector.clone())
+        .await
+        .unwrap();
+    let vfs = MdbaseVfs::new_with_poll_interval(client.clone(), Some(Duration::from_millis(50)))
+        .await
+        .unwrap();
+    let root = vfs.attach("").unwrap();
+
+    // Drop the underlying session and create a new record externally while disconnected.
+    let kill = connector.kill_switches.lock().await.pop().unwrap();
+    let _ = kill.send(());
+    replica
+        .put_record_external(
+            "notes/after_reconnect.md",
+            "---\ntitle: Recovered\n---\nSynced after reconnect\n",
+        )
+        .await;
+
+    // CollectionCache must auto-reconnect, resync, and expose the new record in /raw.
+    let mut found = false;
+    for _ in 0..60 {
+        if walk_path(&vfs, &root, &["raw", "notes", "after_reconnect.md"])
+            .await
+            .is_ok()
+        {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        found,
+        "VFS should auto-reconnect and sync external edits after disconnect"
+    );
+    assert!(client.reconnect_count() >= 1);
+
+    // Verify writing back to mdbase also succeeds on the reconnected session.
+    let mut notes_dir = walk_path(&vfs, &root, &["raw", "notes"]).await.unwrap();
+    vfs.create(
+        &mut notes_dir,
+        "written_post_reconnect.md",
+        OpenFlags::read_write().with_truncate(true),
+        0o644,
+    )
+    .await
+    .unwrap();
+    vfs.write(
+        &mut notes_dir,
+        0,
+        b"---\ntitle: Post Reconnect\n---\nWorks!\n",
+    )
+    .await
+    .unwrap();
+    vfs.clunk(&mut notes_dir).await.unwrap();
+
+    let fetched = client
+        .get(
+            "notes/written_post_reconnect.md",
+            mdbase_connect_client::types::Include {
+                effective: None,
+                body: None,
+                document: Some(true),
+                diagnostics: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        fetched
+            .document
+            .as_deref()
+            .is_some_and(|d| d.contains("Works!"))
+    );
+}
+
+#[tokio::test]
+async fn vfs_rename_overwrites_existing_record() {
+    let replica = MockReplica::demo();
+    let client = replica.connect().await.unwrap();
+    let vfs = MdbaseVfs::new(client.clone()).await.unwrap();
+    let root = vfs.attach("").unwrap();
+
+    // Create a second non-temp markdown note and rename it over notes/welcome.md.
+    let mut notes_dir = walk_path(&vfs, &root, &["raw", "notes"]).await.unwrap();
+    vfs.create(
+        &mut notes_dir,
+        "replacement.md",
+        OpenFlags::read_write().with_truncate(true),
+        0o644,
+    )
+    .await
+    .unwrap();
+    let replacement = b"---\ntitle: Replaced\n---\nOverwritten via POSIX rename\n";
+    vfs.write(&mut notes_dir, 0, replacement).await.unwrap();
+    vfs.clunk(&mut notes_dir).await.unwrap();
+
+    let notes_dir = walk_path(&vfs, &root, &["raw", "notes"]).await.unwrap();
+    vfs.rename(&notes_dir, "replacement.md", &notes_dir, "welcome.md")
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        walk_path(&vfs, &root, &["raw", "notes", "replacement.md"]).await,
+        Err(VfsError::NotFound)
+    ));
+    let mut welcome = walk_path(&vfs, &root, &["raw", "notes", "welcome.md"])
+        .await
+        .unwrap();
+    vfs.open(&mut welcome, OpenFlags::read_only())
+        .await
+        .unwrap();
+    assert_eq!(vfs.read(&welcome, 0, 4096).await.unwrap(), replacement);
+    vfs.clunk(&mut welcome).await.unwrap();
 }

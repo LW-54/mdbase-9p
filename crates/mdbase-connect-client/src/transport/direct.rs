@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::http::header::{HeaderValue, ORIGIN};
 
 use crate::carrier::{ClientInfo, FrameChannel, MAX_CLIENT_FRAME, decode_hello_response};
 use crate::error::{MdbaseError, Result};
-use crate::session::CollectionClient;
+use crate::session::{CollectionClient, ConnectedSession};
 
 /// Normalize a HTTP(S)/WS(S) server base URL into a WebSocket base without trailing slash.
 #[must_use]
@@ -90,16 +90,16 @@ pub async fn pair_direct(server_ws_base: &str, code: &str, origin: &str) -> Resu
     ))
 }
 
-/// Connect to a direct self-hosted `mdbase` replica (`/_mdbase/replica`).
+/// Connect to a direct self-hosted `mdbase` replica (`/_mdbase/replica`) and return a [`ConnectedSession`].
 ///
 /// # Errors
 /// Returns an error if WebSocket connection, secret verification, or the `hello` exchange fails.
-pub async fn connect_direct(
+pub async fn connect_direct_session(
     server_ws_base: &str,
     secret_hex: &str,
     origin: &str,
     client_info: &ClientInfo,
-) -> Result<Arc<CollectionClient>> {
+) -> Result<ConnectedSession> {
     let base = normalize_ws_base(server_ws_base);
     let url = format!("{base}/_mdbase/replica");
     let req = build_direct_ws_request(&url, origin)?;
@@ -154,6 +154,20 @@ pub async fn connect_direct(
         }
     };
 
+    let channel = spawn_direct_pump(ws);
+
+    Ok(ConnectedSession {
+        channel,
+        hello,
+        transport_label: format!("direct:{url}"),
+    })
+}
+
+fn spawn_direct_pump(
+    mut ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> FrameChannel {
     let (out_tx, mut out_rx) = mpsc::channel::<ClientFrame>(64);
     let (in_tx, in_rx) = mpsc::channel::<ClientFrame>(128);
 
@@ -189,7 +203,15 @@ pub async fn connect_direct(
                         Some(Ok(Message::Ping(p))) => {
                             let _ = ws.send(Message::Pong(p)).await;
                         }
-                        Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                        Some(Ok(Message::Close(frame))) => {
+                            tracing::info!(?frame, "direct replica WebSocket closed");
+                            break;
+                        }
+                        Some(Err(e)) => {
+                            tracing::info!(error = %e, "direct replica WebSocket error");
+                            break;
+                        }
+                        None => break,
                         Some(Ok(_)) => {}
                     }
                 }
@@ -197,12 +219,27 @@ pub async fn connect_direct(
         }
     });
 
-    Ok(CollectionClient::from_channel(
-        FrameChannel {
-            outbound_tx: out_tx,
-            inbound_rx: in_rx,
-        },
-        hello,
+    FrameChannel {
+        outbound_tx: out_tx,
+        inbound_rx: in_rx,
+    }
+}
+
+/// Connect to a direct self-hosted `mdbase` replica (`/_mdbase/replica`).
+///
+/// # Errors
+/// Returns an error if WebSocket connection, secret verification, or the `hello` exchange fails.
+pub async fn connect_direct(
+    server_ws_base: &str,
+    secret_hex: &str,
+    origin: &str,
+    client_info: &ClientInfo,
+) -> Result<Arc<CollectionClient>> {
+    let session = connect_direct_session(server_ws_base, secret_hex, origin, client_info).await?;
+    Ok(CollectionClient::from_channel_labeled(
+        session.channel,
+        session.hello,
+        session.transport_label,
     ))
 }
 

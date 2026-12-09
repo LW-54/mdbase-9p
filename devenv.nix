@@ -16,9 +16,11 @@
     cargo-expand
     cargo-nextest
     cargo-deny
+    jq
     taplo
     nixd
     nixfmt
+    yazi
   ];
 
   pre-commit.hooks = {

@@ -166,20 +166,28 @@ impl CtlNamespace {
 
     async fn status_bytes(&self) -> Vec<u8> {
         let counts = self.cache.counts().await;
-        let hello = self.client.hello();
+        let hello = self.client.current_hello().await;
         let sync = self
             .client
             .get_status()
             .await
             .ok()
             .unwrap_or_else(|| hello.status.clone());
+        let connected = !self.client.is_closed().await;
+        let transport = self.client.transport_label().await;
+        let reconnects = self.client.reconnect_count();
+        let cursor = self.cache.cursor().await;
         let rejected_count = self.ctl.rejected.read().await.len();
+        let error_count = self.ctl.errors.read().await.len();
 
         let payload = serde_json::json!({
             "collection_id": hello.collection.to_uuid_string(),
             "runtime_version": hello.runtime_version,
             "api_version": [hello.version.major, hello.version.minor],
             "sem": [hello.sem.major, hello.sem.minor],
+            "transport": transport,
+            "connected": connected,
+            "reconnects": reconnects,
             "capabilities": hello.grant.capabilities,
             "sync": {
                 "mode": format!("{:?}", sync.mode),
@@ -189,6 +197,7 @@ impl CtlNamespace {
                 "pending": sync.pending,
                 "holds": sync.holds,
                 "unresolved": sync.unresolved,
+                "cursor": cursor,
             },
             "cache": {
                 "records": counts.records,
@@ -197,6 +206,7 @@ impl CtlNamespace {
                 "empty_dirs": counts.empty_dirs,
                 "view_gen": counts.view_gen,
             },
+            "error_count": error_count,
             "rejected_count": rejected_count,
         });
         let mut s = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());

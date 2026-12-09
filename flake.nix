@@ -96,6 +96,197 @@
 
           apps.default = self'.apps.mdbase-9p;
 
+          devShells.test =
+            let
+              mdbaseMount = pkgs.writeShellApplication {
+                name = "mdbase-mount";
+                runtimeInputs = [
+                  self'.packages.mdbase-9p
+                  pkgs.coreutils
+                  pkgs.jq
+                  pkgs.util-linux
+                ];
+                text = ''
+                  set -euo pipefail
+                  target="''${1:-}"
+                  mnt="''${2:-/tmp/mdbase-mnt}"
+                  user_tag="''${USER:-user}"
+                  sock="/tmp/mdbase-9p-''${user_tag}.sock"
+                  log="/tmp/mdbase-9p-''${user_tag}.log"
+                  pidfile="/tmp/mdbase-9p-''${user_tag}.pid"
+
+                  if mountpoint -q "$mnt" 2>/dev/null; then
+                    echo "Unmounting existing mount at $mnt ..."
+                    sudo umount "$mnt"
+                  fi
+                  if [ -f "$pidfile" ]; then
+                    old_pid="$(cat "$pidfile" 2>/dev/null || true)"
+                    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+                      echo "Stopping previous mdbase-9p (pid $old_pid) ..."
+                      kill "$old_pid" 2>/dev/null || true
+                      sleep 0.3
+                    fi
+                    rm -f "$pidfile"
+                  fi
+                  rm -f "$sock"
+                  mkdir -p "$mnt"
+
+                  serve_args=(serve)
+                  if [ "$target" = "--mock" ]; then
+                    serve_args+=(--mock)
+                  elif [ -n "$target" ]; then
+                    serve_args+=("$target")
+                  fi
+                  serve_args+=(--unix "$sock")
+
+                  echo "Starting: mdbase-9p ''${serve_args[*]}"
+                  RUST_LOG="''${RUST_LOG:-info}" nohup mdbase-9p "''${serve_args[@]}" >"$log" 2>&1 &
+                  srv_pid=$!
+                  echo "$srv_pid" >"$pidfile"
+
+                  for _ in $(seq 1 60); do
+                    if [ -S "$sock" ]; then
+                      break
+                    fi
+                    if ! kill -0 "$srv_pid" 2>/dev/null; then
+                      echo "mdbase-9p exited before socket became ready. Log ($log):" >&2
+                      cat "$log" >&2
+                      rm -f "$pidfile"
+                      exit 1
+                    fi
+                    sleep 0.25
+                  done
+
+                  if [ ! -S "$sock" ]; then
+                    echo "Timed out waiting for $sock. Log ($log):" >&2
+                    cat "$log" >&2
+                    kill "$srv_pid" 2>/dev/null || true
+                    rm -f "$pidfile"
+                    exit 1
+                  fi
+
+                  echo "Mounting 9P2000.L filesystem at $mnt (cache=none) ..."
+                  sudo mount -t 9p -o "version=9p2000.L,trans=unix,cache=none" "$sock" "$mnt"
+
+                  echo ""
+                  echo "Mounted $mnt (pid $srv_pid, log $log)"
+                  echo "Status:"
+                  jq . "$mnt/ctl/status" || cat "$mnt/ctl/status"
+                  echo ""
+                  echo "Next:"
+                  echo "  yazi $mnt/raw       # browse & edit collection files"
+                  echo "  mdbase-logs         # tail live sync logs"
+                  echo "  mdbase-status       # inspect /ctl/status and /ctl/errors"
+                  echo "  mdbase-umount       # unmount and stop mdbase-9p"
+                '';
+              };
+
+              mdbaseUmount = pkgs.writeShellApplication {
+                name = "mdbase-umount";
+                runtimeInputs = [
+                  pkgs.coreutils
+                  pkgs.util-linux
+                ];
+                text = ''
+                  set -euo pipefail
+                  mnt="''${1:-/tmp/mdbase-mnt}"
+                  user_tag="''${USER:-user}"
+                  sock="/tmp/mdbase-9p-''${user_tag}.sock"
+                  pidfile="/tmp/mdbase-9p-''${user_tag}.pid"
+
+                  if mountpoint -q "$mnt" 2>/dev/null; then
+                    echo "Unmounting $mnt ..."
+                    sudo umount "$mnt"
+                  else
+                    echo "$mnt is not mounted."
+                  fi
+
+                  if [ -f "$pidfile" ]; then
+                    pid="$(cat "$pidfile" 2>/dev/null || true)"
+                    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                      echo "Stopping mdbase-9p (pid $pid) ..."
+                      kill "$pid" 2>/dev/null || true
+                    fi
+                    rm -f "$pidfile"
+                  fi
+                  rm -f "$sock"
+                '';
+              };
+
+              mdbaseStatus = pkgs.writeShellApplication {
+                name = "mdbase-status";
+                runtimeInputs = [
+                  pkgs.coreutils
+                  pkgs.jq
+                ];
+                text = ''
+                  set -euo pipefail
+                  mnt="''${1:-/tmp/mdbase-mnt}"
+                  if [ ! -f "$mnt/ctl/status" ]; then
+                    echo "Not mounted at $mnt (missing $mnt/ctl/status). Run: mdbase-mount [collection]" >&2
+                    exit 1
+                  fi
+                  echo "=== $mnt/ctl/status ==="
+                  jq . "$mnt/ctl/status" || cat "$mnt/ctl/status"
+                  echo ""
+                  echo "=== $mnt/ctl/errors ==="
+                  if [ -s "$mnt/ctl/errors" ]; then
+                    cat "$mnt/ctl/errors"
+                  else
+                    echo "(no errors)"
+                  fi
+                  if [ -d "$mnt/ctl/rejected" ] && [ -n "$(ls -A "$mnt/ctl/rejected" 2>/dev/null)" ]; then
+                    echo ""
+                    echo "=== $mnt/ctl/rejected ==="
+                    ls -la "$mnt/ctl/rejected"
+                  fi
+                '';
+              };
+
+              mdbaseLogs = pkgs.writeShellApplication {
+                name = "mdbase-logs";
+                runtimeInputs = [ pkgs.coreutils ];
+                text = ''
+                  set -euo pipefail
+                  user_tag="''${USER:-user}"
+                  log="/tmp/mdbase-9p-''${user_tag}.log"
+                  if [ ! -f "$log" ]; then
+                    echo "No log file at $log yet. Start with: mdbase-mount [collection]" >&2
+                    exit 1
+                  fi
+                  exec tail -n 50 -f "$log"
+                '';
+              };
+            in
+            pkgs.mkShellNoCC {
+              name = "mdbase-9p-test";
+              packages = [
+                self'.packages.mdbase-9p
+                pkgs.yazi
+                pkgs.jq
+                pkgs.ripgrep
+                pkgs.fd
+                pkgs.file
+                mdbaseMount
+                mdbaseUmount
+                mdbaseStatus
+                mdbaseLogs
+              ];
+              shellHook = ''
+                cat <<'EOF'
+mdbase-9p test shell ready (includes mdbase-9p, yazi, jq, rg, fd).
+
+Quick start:
+  mdbase-9p collections                 # list connected collections
+  mdbase-mount [alias|--mock] [dir]     # serve + mount 9P (default dir: /tmp/mdbase-mnt)
+  yazi /tmp/mdbase-mnt/raw              # browse, edit, rename, create, delete notes
+  mdbase-status                         # inspect /ctl/status, /ctl/errors, /ctl/rejected
+  mdbase-logs                           # watch live sync logs
+  mdbase-umount                         # unmount and stop mdbase-9p
+EOF
+              '';
+            };
+
           devenv.shells.default = {
             imports = [ ./devenv.nix ];
           };

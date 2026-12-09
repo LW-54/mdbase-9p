@@ -5,7 +5,7 @@ use tokio::net::UnixStream;
 
 use crate::carrier::{ClientInfo, LengthPrefixedU16Carrier, NoiseClientSession, Prologue};
 use crate::error::{MdbaseError, Result};
-use crate::session::CollectionClient;
+use crate::session::{CollectionClient, ConnectedSession};
 use crate::types::hex_decode;
 
 #[derive(Debug, Clone)]
@@ -162,18 +162,18 @@ pub fn read_daemon_identity(state_dir: &Path) -> Result<DaemonIdentity> {
     })
 }
 
-/// Connect to a local `mdbn-daemon` replica socket using Noise IK over `u16be` framing.
+/// Connect to a local `mdbn-daemon` replica socket and return a raw [`ConnectedSession`].
 ///
 /// # Errors
 /// Returns an error if connecting to the Unix socket or completing the Noise IK handshake fails.
-pub async fn connect_local_ipc(
+pub async fn connect_local_ipc_session(
     socket_path: &Path,
     daemon: &DaemonIdentity,
     collection_id: [u8; 16],
     grant_id: [u8; 16],
     client_noise_secret: &[u8; 32],
     client_info: &ClientInfo,
-) -> Result<std::sync::Arc<CollectionClient>> {
+) -> Result<ConnectedSession> {
     let stream = UnixStream::connect(socket_path).await.map_err(|e| {
         MdbaseError::Transport(format!(
             "connect local replica socket {}: {e}",
@@ -195,5 +195,37 @@ pub async fn connect_local_ipc(
         client_info,
     )
     .await?;
-    Ok(CollectionClient::from_channel(channel, hello))
+    Ok(ConnectedSession {
+        channel,
+        hello,
+        transport_label: format!("local_ipc:{}", socket_path.display()),
+    })
+}
+
+/// Connect to a local `mdbn-daemon` replica socket using Noise IK over `u16be` framing.
+///
+/// # Errors
+/// Returns an error if connecting to the Unix socket or completing the Noise IK handshake fails.
+pub async fn connect_local_ipc(
+    socket_path: &Path,
+    daemon: &DaemonIdentity,
+    collection_id: [u8; 16],
+    grant_id: [u8; 16],
+    client_noise_secret: &[u8; 32],
+    client_info: &ClientInfo,
+) -> Result<std::sync::Arc<CollectionClient>> {
+    let session = connect_local_ipc_session(
+        socket_path,
+        daemon,
+        collection_id,
+        grant_id,
+        client_noise_secret,
+        client_info,
+    )
+    .await?;
+    Ok(CollectionClient::from_channel_labeled(
+        session.channel,
+        session.hello,
+        session.transport_label,
+    ))
 }

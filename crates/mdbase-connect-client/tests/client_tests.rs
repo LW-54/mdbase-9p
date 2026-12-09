@@ -551,3 +551,80 @@ fn local_ipc_paths_honor_mdbase_home() {
         );
     }
 }
+
+#[tokio::test]
+async fn client_auto_reconnects_and_retries_rpc_after_session_drop() {
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, oneshot};
+
+    use mdbase_connect_client::{CollectionClient, ConnectedSession, SessionConnector};
+
+    struct KillableMockConnector {
+        replica: MockReplica,
+        kill_switches: Mutex<Vec<oneshot::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionConnector for KillableMockConnector {
+        async fn connect(&self) -> mdbase_connect_client::Result<ConnectedSession> {
+            let (session, kill_tx) = self.replica.connect_session_with_kill_switch().await;
+            self.kill_switches.lock().await.push(kill_tx);
+            Ok(session)
+        }
+    }
+
+    let replica = MockReplica::demo();
+    let connector = Arc::new(KillableMockConnector {
+        replica: replica.clone(),
+        kill_switches: Mutex::new(Vec::new()),
+    });
+    let client = CollectionClient::connect_with_connector(connector.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(client.reconnect_count(), 0);
+    assert!(client.describe(false).await.is_ok());
+
+    // Simulate sudden server disconnect (e.g. Cloudflare DO 1012 rehandshake).
+    let kill = connector.kill_switches.lock().await.pop().unwrap();
+    let _ = kill.send(());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(client.is_closed().await);
+
+    // Next RPC transparently reconnects and succeeds.
+    let info = client.describe(false).await.unwrap();
+    assert_eq!(info.spec_version, "0.3.0");
+    assert_eq!(client.reconnect_count(), 1);
+    assert!(!client.is_closed().await);
+}
+
+#[tokio::test]
+#[cfg(feature = "native-ipc")]
+async fn length_prefixed_u16_carrier_recv_is_cancel_safe() {
+    use tokio::io::AsyncWriteExt as _;
+
+    use mdbase_connect_client::MessageCarrier as _;
+    use mdbase_connect_client::carrier::LengthPrefixedU16Carrier;
+
+    let (client_stream, mut server_stream) = tokio::io::duplex(1024);
+    let mut carrier = LengthPrefixedU16Carrier::new(client_stream);
+
+    // Write length prefix + only first 3 bytes of a 10-byte payload.
+    let payload = b"0123456789";
+    let len_bytes = u16::try_from(payload.len()).unwrap().to_be_bytes();
+    server_stream.write_all(&len_bytes).await.unwrap();
+    server_stream.write_all(&payload[..3]).await.unwrap();
+    server_stream.flush().await.unwrap();
+
+    // Cancel recv() mid-frame (simulating tokio::select! picking outbound send).
+    let timed_out =
+        tokio::time::timeout(std::time::Duration::from_millis(30), carrier.recv()).await;
+    assert!(timed_out.is_err(), "partial frame should still be waiting");
+
+    // Now write the rest of the frame; subsequent recv() must return the complete payload.
+    server_stream.write_all(&payload[3..]).await.unwrap();
+    server_stream.flush().await.unwrap();
+
+    let received = carrier.recv().await.unwrap().unwrap();
+    assert_eq!(received, payload);
+}

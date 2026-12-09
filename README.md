@@ -45,7 +45,35 @@ nix run . -- serve --mock --unix /tmp/mdbase-9p.sock
 cargo run -p mdbase-9p -- serve --mock --unix /tmp/mdbase-9p.sock
 ```
 
-### Connect to a real `mdbase-connect` collection
+### Test shell with `mdbase-9p` + `yazi` (one command)
+
+Enter a lightweight Nix shell containing `mdbase-9p`, `yazi`, `jq`, `rg`, `fd`, and mount helpers (`mdbase-mount`, `mdbase-umount`, `mdbase-status`, `mdbase-logs`):
+
+```bash
+nix develop github:LW-54/mdbase-9p#test
+```
+
+Inside the shell:
+
+```bash
+# Connect your collection once (skip if already connected)
+mdbase-9p connect --alias notes
+
+# Serve + mount in one command (default mountpoint: /tmp/mdbase-mnt)
+mdbase-mount notes            # or: mdbase-mount --mock
+
+# Browse, edit, create, rename, and delete notes live in yazi
+yazi /tmp/mdbase-mnt/raw
+
+# Inspect live sync status, errors, or watch live sync logs
+mdbase-status
+mdbase-logs
+
+# Cleanly unmount and stop mdbase-9p
+mdbase-umount
+```
+
+### Connect to a real `mdbase-connect` collection (manual)
 
 ```bash
 # 1. Authorize a collection via mdbase Connect (opens browser, or pass --headless on SSH/servers)
@@ -65,7 +93,7 @@ nix run github:LW-54/mdbase-9p -- serve notes --unix /tmp/mdbase-notes.sock
 
 # 4. Mount on Linux (in another shell)
 sudo mkdir -p /mnt/mdbase
-sudo mount -t 9p -o version=9p2000.L,trans=unix,uname=$USER,cache=none /tmp/mdbase-notes.sock /mnt/mdbase
+sudo mount -t 9p -o version=9p2000.L,trans=unix,cache=none /tmp/mdbase-notes.sock /mnt/mdbase
 ```
 
 ## Development Environment

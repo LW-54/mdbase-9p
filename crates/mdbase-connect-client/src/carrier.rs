@@ -257,10 +257,11 @@ impl NoiseClientSession {
                                 }
                             }
                             Ok(None) => {
+                                tracing::info!("Noise carrier closed by peer");
                                 break;
                             }
                             Err(e) => {
-                                tracing::debug!(error = %e, "Noise carrier recv error");
+                                tracing::info!(error = %e, "Noise carrier recv error");
                                 break;
                             }
                         }
@@ -345,6 +346,7 @@ pub async fn drain_length_prefixed_frames(
 pub struct LengthPrefixedU16Carrier<S> {
     rd: tokio::io::ReadHalf<S>,
     wr: tokio::io::WriteHalf<S>,
+    rx_buf: Vec<u8>,
 }
 
 #[cfg(any(feature = "native-ipc", test))]
@@ -354,7 +356,21 @@ where
 {
     pub fn new(stream: S) -> Self {
         let (rd, wr) = tokio::io::split(stream);
-        Self { rd, wr }
+        Self {
+            rd,
+            wr,
+            rx_buf: Vec::new(),
+        }
+    }
+
+    fn try_take_message(&mut self) -> Option<Vec<u8>> {
+        let head = self.rx_buf.get(..2)?;
+        let len_arr: [u8; 2] = head.try_into().ok()?;
+        let len = usize::from(u16::from_be_bytes(len_arr));
+        let end = 2usize.checked_add(len)?;
+        let payload = self.rx_buf.get(2..end)?.to_vec();
+        self.rx_buf.drain(..end);
+        Some(payload)
     }
 }
 
@@ -390,19 +406,23 @@ where
 
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
         use tokio::io::AsyncReadExt as _;
-        let mut len_buf = [0u8; 2];
-        match self.rd.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(MdbaseError::Transport(e.to_string())),
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(msg) = self.try_take_message() {
+                return Ok(Some(msg));
+            }
+            let n = self
+                .rd
+                .read(&mut tmp)
+                .await
+                .map_err(|e| MdbaseError::Transport(e.to_string()))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if let Some(chunk) = tmp.get(..n) {
+                self.rx_buf.extend_from_slice(chunk);
+            }
         }
-        let len = usize::from(u16::from_be_bytes(len_buf));
-        let mut buf = vec![0u8; len];
-        self.rd
-            .read_exact(&mut buf)
-            .await
-            .map_err(|e| MdbaseError::Transport(e.to_string()))?;
-        Ok(Some(buf))
     }
 
     async fn close(&mut self) {

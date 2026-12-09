@@ -18,11 +18,11 @@ use mdbn_wire::intent::{
     ResourceDelete, ResourcePut,
 };
 use mdbn_wire::policy::Role;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, oneshot};
 
 use crate::carrier::{ClientInfo, FrameChannel, MessageCarrier, NoiseClientSession, Prologue};
 use crate::error::{MdbaseError, Result};
-use crate::session::CollectionClient;
+use crate::session::{CollectionClient, ConnectedSession};
 use crate::types::{
     ChangesPage, ResourceState, ResourceView, cbor_opt, cbor_req, new_uuid_v7, sha256_hash,
 };
@@ -331,6 +331,48 @@ impl MockReplica {
         drop(s);
     }
 
+    /// Connect directly via an in-memory `FrameChannel` and return a `(ConnectedSession, kill_tx)`
+    /// pair so tests can simulate sudden transport drops (`1012 rehandshake`, relay idle close, etc.).
+    pub async fn connect_session_with_kill_switch(
+        &self,
+    ) -> (ConnectedSession, oneshot::Sender<()>) {
+        let (req_tx, mut req_rx) = mpsc::channel::<ClientFrame>(64);
+        let (resp_tx, resp_rx) = mpsc::channel::<ClientFrame>(128);
+        let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+
+        let hello = self.build_hello_result().await;
+        let replica = self.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut kill_rx => break,
+                    maybe_frame = req_rx.recv() => {
+                        let Some(frame) = maybe_frame else {
+                            break;
+                        };
+                        if let ClientFrame::Request(req) = frame {
+                            let resp = replica.handle_request(req, &resp_tx).await;
+                            if resp_tx.send(ClientFrame::Response(resp)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let session = ConnectedSession {
+            channel: FrameChannel {
+                outbound_tx: req_tx,
+                inbound_rx: resp_rx,
+            },
+            hello,
+            transport_label: "mock".to_owned(),
+        };
+        (session, kill_tx)
+    }
+
     /// Connect directly via an in-memory `FrameChannel`.
     ///
     /// # Errors
@@ -353,12 +395,13 @@ impl MockReplica {
             }
         });
 
-        Ok(CollectionClient::from_channel(
+        Ok(CollectionClient::from_channel_labeled(
             FrameChannel {
                 outbound_tx: req_tx,
                 inbound_rx: resp_rx,
             },
             hello,
+            "mock".to_owned(),
         ))
     }
 

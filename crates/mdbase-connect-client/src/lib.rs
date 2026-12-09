@@ -16,5 +16,5 @@ pub mod types;
 
 pub use carrier::{ClientInfo, FrameChannel, MessageCarrier, NoiseClientSession, Prologue};
 pub use error::{MdbaseError, Result};
-pub use session::CollectionClient;
+pub use session::{CollectionClient, ConnectedSession, SessionConnector};
 pub use transport::ConnectMode;

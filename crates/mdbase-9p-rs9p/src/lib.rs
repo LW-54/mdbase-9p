@@ -436,7 +436,9 @@ impl Filesystem for Rs9pServer {
         let mut guard = fid.aux.handle.write().await;
         if let Some(mut handle) = guard.take() {
             drop(guard);
-            let _ = self.vfs.clunk(&mut handle).await;
+            if let Err(err) = self.vfs.clunk(&mut handle).await {
+                tracing::warn!(path = %handle.path, error = %err, "9P clunk flush failed");
+            }
         }
         Ok(FCall::RClunk)
     }

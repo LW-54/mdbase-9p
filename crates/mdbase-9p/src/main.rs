@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -14,7 +15,7 @@ use mdbase_connect_client::auth::{
 use mdbase_connect_client::carrier::ClientInfo;
 use mdbase_connect_client::mock::MockReplica;
 use mdbase_connect_client::transport::direct::pair_direct;
-use mdbase_connect_client::transport::{ConnectMode, connect_stored_grant};
+use mdbase_connect_client::transport::{ConnectMode, connect_stored_grant_reconnectable};
 use mdbase_vfs::MdbaseVfs;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::net::TcpListener;
@@ -107,6 +108,10 @@ enum Commands {
         /// Serve an in-memory demo collection without Connect or stored credentials.
         #[arg(long, conflicts_with_all = ["collection", "local_only", "remote_only"])]
         mock: bool,
+
+        /// Periodic live-sync poll/keepalive interval in seconds (`0` disables polling).
+        #[arg(long, default_value_t = 5)]
+        poll_interval: u64,
     },
 }
 
@@ -156,7 +161,19 @@ async fn run(cli: Cli) -> CliResult<()> {
             local_only,
             remote_only,
             mock,
-        } => cmd_serve(collection, unix, tcp, local_only, remote_only, mock).await,
+            poll_interval,
+        } => {
+            cmd_serve(
+                collection,
+                unix,
+                tcp,
+                local_only,
+                remote_only,
+                mock,
+                poll_interval,
+            )
+            .await
+        }
     }
 }
 
@@ -419,6 +436,7 @@ async fn cmd_serve(
     local_only: bool,
     remote_only: bool,
     mock: bool,
+    poll_interval_secs: u64,
 ) -> CliResult<()> {
     let client = if mock {
         tracing::info!("connecting to built-in MockReplica demo collection");
@@ -427,8 +445,8 @@ async fn cmd_serve(
             .await
             .map_err(|e| e.to_string())?
     } else {
-        let store = FileGrantStore::open_default().map_err(|e| e.to_string())?;
-        let grant = resolve_grant(&store, collection.as_deref()).await?;
+        let store = Arc::new(FileGrantStore::open_default().map_err(|e| e.to_string())?);
+        let grant = resolve_grant(store.as_ref(), collection.as_deref()).await?;
         let mode = if local_only {
             ConnectMode::LocalOnly
         } else if remote_only {
@@ -437,16 +455,43 @@ async fn cmd_serve(
             ConnectMode::Auto
         };
         tracing::info!(grant_key = %grant.key(), ?mode, "connecting to collection");
-        connect_stored_grant(&store, &grant, mode, &ClientInfo::default())
+        connect_stored_grant_reconnectable(store, grant, mode, ClientInfo::default())
             .await
             .map_err(|e| e.to_string())?
     };
 
-    let vfs = MdbaseVfs::new(client).await.map_err(|e| e.to_string())?;
+    let poll_interval = (poll_interval_secs > 0).then(|| Duration::from_secs(poll_interval_secs));
+    let vfs = MdbaseVfs::new_with_poll_interval(client.clone(), poll_interval)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let hello = client.current_hello().await;
+    let transport = client.transport_label().await;
+    let counts = vfs.cache().counts().await;
+    let caps = &hello.grant.capabilities;
+    tracing::info!(
+        transport = %transport,
+        collection_id = %hello.collection.to_uuid_string(),
+        runtime = %hello.runtime_version,
+        sync_mode = ?hello.status.mode,
+        sync_connection = ?hello.status.connection,
+        records = counts.records,
+        files = counts.files,
+        resources = counts.resources,
+        poll_interval_secs,
+        capabilities = ?caps,
+        "collection synced and ready"
+    );
+    if !caps.iter().any(|c| c == "records.edit") && !caps.iter().any(|c| c == "records.create") {
+        tracing::warn!(
+            capabilities = ?caps,
+            "grant does not include `records.create` or `records.edit` — writes in /raw will be rejected by mdbase; re-run `mdbase-9p connect` and enable write permissions"
+        );
+    }
 
     if let Some(addr) = tcp {
         let (host, port) = split_host_port(&addr);
-        println!("Serving mdbase 9P2000.L on tcp://{addr}");
+        println!("Serving mdbase 9P2000.L on tcp://{addr} (transport: {transport})");
         println!(
             "Linux mount command:\n  sudo mount -t 9p -o version=9p2000.L,trans=tcp,port={port},cache=none {host} /mnt/mdbase"
         );
@@ -461,7 +506,10 @@ async fn cmd_serve(
         }
     } else {
         let sock_path = unix.unwrap_or_else(default_unix_socket_path);
-        println!("Serving mdbase 9P2000.L on unix://{}", sock_path.display());
+        println!(
+            "Serving mdbase 9P2000.L on unix://{} (transport: {transport})",
+            sock_path.display()
+        );
         println!(
             "Linux mount command:\n  sudo mount -t 9p -o version=9p2000.L,trans=unix,cache=none {} /mnt/mdbase",
             sock_path.display()

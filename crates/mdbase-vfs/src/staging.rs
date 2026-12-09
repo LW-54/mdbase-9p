@@ -30,9 +30,14 @@ impl StagingStore {
             return true;
         }
         if name.starts_with(".#")
+            || name.starts_with(".~")
             || name.starts_with(".goutputstream-")
+            || (name.len() > 2 && name.starts_with('#') && name.ends_with('#'))
             || name.ends_with('~')
-            || has_ascii_ext(name, &["swp", "swo", "swx", "tmp", "bak"])
+            || has_ascii_ext(
+                name,
+                &["swp", "swo", "swx", "tmp", "bak", "bkp", "part", "kate-swp"],
+            )
         {
             return true;
         }

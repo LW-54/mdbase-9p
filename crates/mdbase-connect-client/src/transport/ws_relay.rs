@@ -12,7 +12,7 @@ use crate::auth::crypto::b64u_decode;
 use crate::auth::oauth::{ControlRouteResponse, RouteTarget};
 use crate::carrier::{ClientInfo, MessageCarrier, NoiseClientSession, Prologue};
 use crate::error::{MdbaseError, Result};
-use crate::session::CollectionClient;
+use crate::session::{CollectionClient, ConnectedSession};
 use crate::types::{hex_decode, hex_encode, parse_uuid_b16};
 
 type WsStream =
@@ -154,6 +154,7 @@ impl MessageCarrier for RelayPipeCarrier {
                             .get("reason")
                             .and_then(|r| r.as_str())
                             .unwrap_or("pipe_closed");
+                        tracing::info!(reason, "relay pipe closed by server");
                         return Err(MdbaseError::Transport(format!(
                             "relay pipe closed: {reason}"
                         )));
@@ -162,7 +163,10 @@ impl MessageCarrier for RelayPipeCarrier {
                 Message::Ping(p) => {
                     let _ = self.ws.send(Message::Pong(p)).await;
                 }
-                Message::Close(_) => return Ok(None),
+                Message::Close(frame) => {
+                    tracing::info!(?frame, "relay WebSocket closed by server");
+                    return Ok(None);
+                }
                 Message::Pong(_) | Message::Frame(_) => {}
             }
         }
@@ -211,7 +215,10 @@ impl MessageCarrier for HostedWsCarrier {
                 Message::Ping(p) => {
                     let _ = self.ws.send(Message::Pong(p)).await;
                 }
-                Message::Close(_) => return Ok(None),
+                Message::Close(frame) => {
+                    tracing::info!(?frame, "hosted WebSocket closed by server");
+                    return Ok(None);
+                }
                 Message::Text(_) | Message::Pong(_) | Message::Frame(_) => {}
             }
         }
@@ -289,16 +296,16 @@ pub fn route_unavailable_message(route: &ControlRouteResponse) -> Option<String>
     Some(detail.to_owned())
 }
 
-/// Connect over a resolved Connect route (trying targets in order).
+/// Connect over a resolved Connect route (trying targets in order) and return a [`ConnectedSession`].
 ///
 /// # Errors
 /// Returns an error if keys are invalid, the route reports unavailability, or none of the targets in `route` succeed.
-pub async fn connect_remote_route(
+pub async fn connect_remote_route_session(
     route: &ControlRouteResponse,
     access_token: &str,
     grant: &ConnectGrant,
     client_info: &ClientInfo,
-) -> Result<Arc<CollectionClient>> {
+) -> Result<ConnectedSession> {
     if let Some(msg) = route_unavailable_message(route) {
         return Err(MdbaseError::Transport(msg));
     }
@@ -311,7 +318,7 @@ pub async fn connect_remote_route(
 
     let mut last_err: Option<MdbaseError> = None;
     for target in ordered_route_targets(&route.targets) {
-        match connect_one_target(
+        match connect_one_target_session(
             target,
             access_token,
             &route.collection,
@@ -322,7 +329,7 @@ pub async fn connect_remote_route(
         )
         .await
         {
-            Ok(client) => return Ok(client),
+            Ok(session) => return Ok(session),
             Err(e) => {
                 tracing::debug!(device = %target.device, kind = %target.kind, error = %e, "target attempt failed");
                 last_err = Some(e);
@@ -336,7 +343,25 @@ pub async fn connect_remote_route(
     }))
 }
 
-async fn connect_one_target(
+/// Connect over a resolved Connect route (trying targets in order).
+///
+/// # Errors
+/// Returns an error if keys are invalid, the route reports unavailability, or none of the targets in `route` succeed.
+pub async fn connect_remote_route(
+    route: &ControlRouteResponse,
+    access_token: &str,
+    grant: &ConnectGrant,
+    client_info: &ClientInfo,
+) -> Result<Arc<CollectionClient>> {
+    let session = connect_remote_route_session(route, access_token, grant, client_info).await?;
+    Ok(CollectionClient::from_channel_labeled(
+        session.channel,
+        session.hello,
+        session.transport_label,
+    ))
+}
+
+async fn connect_one_target_session(
     target: &RouteTarget,
     access_token: &str,
     route_collection: &str,
@@ -344,7 +369,7 @@ async fn connect_one_target(
     route_grant_str: &str,
     client_noise_sk: &[u8; 32],
     client_info: &ClientInfo,
-) -> Result<Arc<CollectionClient>> {
+) -> Result<ConnectedSession> {
     let dev_b16 = parse_uuid_b16(&target.device)?;
     let pk_vec = hex_decode(&target.noise_pk)?;
     let remote_pk: [u8; 32] = pk_vec
@@ -382,7 +407,11 @@ async fn connect_one_target(
             client_info,
         )
         .await?;
-        return Ok(CollectionClient::from_channel(channel, hello));
+        return Ok(ConnectedSession {
+            channel,
+            hello,
+            transport_label: format!("relay:{}", target.device),
+        });
     }
 
     let send_preamble = target.kind == "hosted";
@@ -399,12 +428,16 @@ async fn connect_one_target(
                 client_info,
             )
             .await?;
-            Ok(CollectionClient::from_channel(channel, hello))
+            Ok(ConnectedSession {
+                channel,
+                hello,
+                transport_label: format!("{}:{}", target.kind, target.device),
+            })
         }
         .await;
 
         match res {
-            Ok(client) => return Ok(client),
+            Ok(session) => return Ok(session),
             Err(MdbaseError::Transport(msg)) => {
                 let Some(&delay_secs) = retry_delays_secs.get(attempt) else {
                     return Err(MdbaseError::Transport(msg));

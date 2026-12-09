@@ -46,7 +46,20 @@ impl MdbaseVfs {
     /// # Errors
     /// Returns an error if the initial collection hydration RPC fails.
     pub async fn new(client: Arc<CollectionClient>) -> ClientResult<Arc<Self>> {
-        let cache = CollectionCache::initialize(client.clone()).await?;
+        Self::new_with_poll_interval(client, Some(crate::cache::DEFAULT_SYNC_POLL_INTERVAL)).await
+    }
+
+    /// Initialize cache + live change feed with a custom periodic sync poll interval
+    /// (`None` disables periodic polling, relying solely on replica pushes).
+    ///
+    /// # Errors
+    /// Returns an error if the initial collection hydration RPC fails.
+    pub async fn new_with_poll_interval(
+        client: Arc<CollectionClient>,
+        poll_interval: Option<std::time::Duration>,
+    ) -> ClientResult<Arc<Self>> {
+        let cache =
+            CollectionCache::initialize_with_poll_interval(client.clone(), poll_interval).await?;
         let ctl_state = CtlState::new();
 
         let mut namespaces: BTreeMap<String, Arc<dyn Namespace>> = BTreeMap::new();

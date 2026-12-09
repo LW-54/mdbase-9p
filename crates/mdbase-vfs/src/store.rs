@@ -19,9 +19,10 @@ use false9::dotfs::{
 };
 use mdbase_connect_client::CollectionClient;
 use mdbase_connect_client::types::{
-    B16, B32, Change, ChangeKind, ChangesPage, ClientPush, Create, Delete, DocVersion,
-    Document as DocOp, FileDelete, FileMove, FileView, Include, Op, Receipt, ReceiptState,
-    RecordTarget, RecordView, Rename, SubmitParams, Text, Value as WireValue, WaitFor, new_uuid_v7,
+    B16, B32, Change, ChangeEntity, ChangeKind, ChangesPage, ClientPush, Create, Delete,
+    DocVersion, Document as DocOp, FileDelete, FileMove, FileView, Include, Op, Receipt,
+    ReceiptState, RecordTarget, RecordView, Rename, SubmitParams, Text, Value as WireValue,
+    WaitFor, new_uuid_v7,
 };
 use mdbn_core::StateView;
 use mdbn_core::ids::{RecordId, Uuid as CoreUuid};
@@ -359,6 +360,8 @@ pub struct RawDirItem {
     pub version: u64,
     /// Last modification timestamp in UNIX seconds.
     pub mtime_sec: i64,
+    /// Sub-second modification timestamp component in nanoseconds.
+    pub mtime_nsec: u64,
     /// Optional content hash.
     pub b3: Option<String>,
     /// `9p-dotfs` flags.
@@ -380,6 +383,8 @@ pub struct RawStatInfo {
     pub version: u64,
     /// Last modification time in UNIX seconds.
     pub mtime_sec: i64,
+    /// Sub-second modification timestamp component in nanoseconds.
+    pub mtime_nsec: u64,
     /// Optional content hash.
     pub b3: Option<String>,
     /// Entry flags.
@@ -391,10 +396,21 @@ struct DirMeta {
     mode: u32,
     version: u64,
     mtime_sec: i64,
+    mtime_nsec: u64,
     flags: Flags,
 }
 
 impl DirMeta {
+    const fn new(mode: u32, version: u64, mtime_sec: i64, flags: Flags) -> Self {
+        Self {
+            mode,
+            version,
+            mtime_sec,
+            mtime_nsec: 0,
+            flags,
+        }
+    }
+
     fn to_index_entry(&self, rel: &str) -> IndexEntry {
         IndexEntry {
             path: to_dotfs_path(rel),
@@ -484,15 +500,7 @@ impl StoreState {
     fn new(collection_id: String) -> Self {
         let now = now_epoch_sec();
         let mut dir_meta = BTreeMap::new();
-        dir_meta.insert(
-            String::new(),
-            DirMeta {
-                mode: 0o755,
-                version: 1,
-                mtime_sec: now,
-                flags: Flags::empty(),
-            },
-        );
+        dir_meta.insert(String::new(), DirMeta::new(0o755, 1, now, Flags::empty()));
         Self {
             mem_state: MemState::new(),
             entries: BTreeMap::new(),
@@ -515,6 +523,7 @@ impl StoreState {
         path: &str,
         mtime_sec: i64,
         raw_log: &EventLog,
+        root_log: &EventLog,
         emit_events: bool,
     ) {
         let mut chain = Vec::new();
@@ -526,25 +535,62 @@ impl StoreState {
         chain.reverse();
         for dir in chain {
             if let Entry::Vacant(slot) = self.dir_meta.entry(dir.clone()) {
-                let mut meta = DirMeta {
-                    mode: 0o755,
-                    version: 1,
-                    mtime_sec,
-                    flags: Flags::empty(),
-                };
+                let mut meta = DirMeta::new(0o755, 1, mtime_sec, Flags::empty());
                 if emit_events {
+                    let raw_idx = meta.to_index_entry(&dir);
+                    let root_idx = prefix_index_entry(&raw_idx, "raw");
                     let seq = raw_log.push_with(|seq| {
-                        meta.version = seq;
+                        let mut idx = raw_idx.clone();
+                        idx.version = seq;
                         EventRecord::Put {
                             seq,
-                            entry: meta.to_index_entry(&dir),
+                            entry: idx,
                             dev: None,
                         }
                     });
                     meta.version = seq;
+                    root_log.push_with(|root_seq| {
+                        let mut idx = root_idx.clone();
+                        idx.version = seq;
+                        EventRecord::Put {
+                            seq: root_seq,
+                            entry: idx,
+                            dev: None,
+                        }
+                    });
                 }
                 slot.insert(meta);
             }
+        }
+    }
+
+    fn touch_parent_dir(&mut self, child_path: &str, mtime_sec: i64) {
+        let parent = rel_parent(child_path);
+        let effective_sec = mtime_sec.max(now_epoch_sec());
+        if let Some(meta) = self.dir_meta.get_mut(parent) {
+            if effective_sec > meta.mtime_sec {
+                meta.mtime_sec = effective_sec;
+                meta.mtime_nsec = 0;
+            } else {
+                meta.mtime_nsec = meta.mtime_nsec.saturating_add(1).min(999_999_999);
+            }
+        } else {
+            self.dir_meta.insert(
+                parent.to_owned(),
+                DirMeta::new(0o755, 1, effective_sec, Flags::empty()),
+            );
+        }
+    }
+
+    fn prune_orphan_dir_meta(&mut self) {
+        let stale: Vec<String> = self
+            .dir_meta
+            .keys()
+            .filter(|d| !d.is_empty() && !self.has_dir(d))
+            .cloned()
+            .collect();
+        for dir in stale {
+            self.dir_meta.remove(&dir);
         }
     }
 
@@ -570,12 +616,7 @@ impl StoreState {
         if let Some(meta) = self.dir_meta.get(dir) {
             return meta.clone();
         }
-        let meta = DirMeta {
-            mode: 0o755,
-            version: 1,
-            mtime_sec: now_epoch_sec(),
-            flags: Flags::empty(),
-        };
+        let meta = DirMeta::new(0o755, 1, now_epoch_sec(), Flags::empty());
         self.dir_meta.insert(dir.to_owned(), meta.clone());
         meta
     }
@@ -589,6 +630,7 @@ impl StoreState {
             size: 0,
             version: meta.version,
             mtime_sec: meta.mtime_sec,
+            mtime_nsec: meta.mtime_nsec,
             b3: None,
             flags: meta.flags,
         }
@@ -603,6 +645,7 @@ impl StoreState {
             size: if truncated { 0 } else { entry.size },
             version: entry.version,
             mtime_sec: entry.mtime_sec,
+            mtime_nsec: 0,
             b3: Some(if truncated {
                 b3_hash(&[])
             } else {
@@ -740,6 +783,9 @@ impl CollectionStore {
     }
 
     async fn hydrate_locked(&self) -> VfsResult<()> {
+        // Anchor changes cursor BEFORE reading snapshot so concurrent writes during
+        // initial hydration are replayed on the next changes pass instead of skipped.
+        let initial_changes = self.client.changes(None, Some(256), true).await.ok();
         let desc = self
             .client
             .describe(false)
@@ -769,45 +815,90 @@ impl CollectionStore {
 
         let loaded_resources = self.load_resource_texts(resources).await;
         let hydrated_blobs = self.prefetch_small_files(&files).await;
-        let initial_changes = self.client.changes(None, Some(256), true).await.ok();
 
         let now_sec = now_epoch_sec();
-        {
-            let mut st = self.state.write().await;
-            st.spec_version = Some(desc.spec_version);
-            st.mem_state = MemState::new();
-            st.entries.clear();
-            st.dir_meta.insert(
-                String::new(),
-                DirMeta {
-                    mode: 0o755,
-                    version: 1,
-                    mtime_sec: now_sec,
-                    flags: Flags::empty(),
-                },
-            );
+        let mut st = self.state.write().await;
+        let was_hydrated = st.sync_state.hydrated;
+        st.spec_version = Some(desc.spec_version);
+        let diff = self.apply_hydrated_snapshot(
+            &mut st,
+            loaded_resources,
+            records,
+            files,
+            &hydrated_blobs,
+            now_sec,
+        );
+        st.sync_state.hydrated = true;
+        if let Some(page) = initial_changes {
+            st.sync_state.cursor = Some(page.cursor);
+        }
+        st.sync_state.sync_seq = st.sync_state.sync_seq.saturating_add(1);
+        st.last_sync_epoch_ms = Some(now_epoch_ms());
+        drop(st);
+        let any_diff = !was_hydrated || diff;
 
-            for (path, source) in loaded_resources {
-                self.hydrate_resource_entry(&mut st, &path, source, now_sec);
-            }
-            for rec in records {
-                self.hydrate_record_entry(&mut st, rec, now_sec);
-            }
-            for file in files {
-                let inline = hydrated_blobs.get(&file.path).cloned();
-                self.hydrate_file_entry(&mut st, file, inline, now_sec);
-            }
+        if any_diff {
+            let _ = self.change_tx.send(self.raw_event_log.current_seq());
+        }
+        Ok(())
+    }
 
-            st.sync_state.hydrated = true;
-            if let Some(page) = initial_changes {
-                st.sync_state.cursor = Some(page.cursor);
+    fn apply_hydrated_snapshot(
+        &self,
+        st: &mut StoreState,
+        loaded_resources: Vec<(String, String)>,
+        records: Vec<RecordView>,
+        files: Vec<FileView>,
+        hydrated_blobs: &BTreeMap<String, Bytes>,
+        now_sec: i64,
+    ) -> bool {
+        let mut new_mem = MemState::new();
+        let mut seen_paths = BTreeSet::new();
+        let mut any_diff = false;
+
+        st.dir_meta_or_init("");
+        for (path, source) in loaded_resources {
+            let (norm, changed) =
+                self.reconcile_hydrated_resource(st, &mut new_mem, &path, source, now_sec);
+            if let Some(n) = norm {
+                seen_paths.insert(n);
+                any_diff |= changed;
             }
-            st.sync_state.sync_seq = st.sync_state.sync_seq.saturating_add(1);
-            st.last_sync_epoch_ms = Some(now_epoch_ms());
+        }
+        for rec in records {
+            let (norm, changed) = self.reconcile_hydrated_record(st, &mut new_mem, rec, now_sec);
+            if let Some(n) = norm {
+                seen_paths.insert(n);
+                any_diff |= changed;
+            }
+        }
+        for file in files {
+            let inline = hydrated_blobs.get(&file.path).cloned();
+            let (norm, changed) = self.reconcile_hydrated_file(st, file, inline, now_sec);
+            if let Some(n) = norm {
+                seen_paths.insert(n);
+                any_diff |= changed;
+            }
         }
 
-        let _ = self.change_tx.send(self.raw_event_log.current_seq());
-        Ok(())
+        let stale_paths: Vec<String> = st
+            .entries
+            .keys()
+            .filter(|p| !seen_paths.contains(*p) && !st.pending_empty_creates.contains(*p))
+            .cloned()
+            .collect();
+        for old_path in stale_paths {
+            st.entries.remove(&old_path);
+            st.blob_cache.remove(&old_path);
+            st.pending_truncates.remove(&old_path);
+            st.touch_parent_dir(&old_path, now_sec);
+            self.push_del_event(&to_dotfs_path(&old_path), None);
+            any_diff = true;
+        }
+
+        st.mem_state = new_mem;
+        st.prune_orphan_dir_meta();
+        any_diff
     }
 
     async fn load_resource_texts(
@@ -842,23 +933,43 @@ impl CollectionStore {
         map
     }
 
-    fn hydrate_resource_entry(
+    fn reconcile_hydrated_resource(
         &self,
         st: &mut StoreState,
+        new_mem: &mut MemState,
         path: &str,
         source: String,
         now_sec: i64,
-    ) {
+    ) -> (Option<String>, bool) {
         let Ok(norm) = normalize_rel_path(path) else {
-            return;
+            return (None, false);
         };
+        new_mem.insert_resource(&norm, &source);
         let bytes = source.as_bytes();
         let b3 = b3_hash(bytes);
+        if let Some(old) = st.entries.get(&norm)
+            && old.b3 == b3
+            && matches!(old.kind, RawEntryKind::Resource { .. })
+        {
+            return (Some(norm), false);
+        }
+        st.pending_empty_creates.remove(&norm);
+        st.pending_truncates.remove(&norm);
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        st.mem_state.insert_resource(&norm, &source);
         st.content_by_b3
             .put(b3.clone(), Bytes::copy_from_slice(bytes));
-        st.ensure_parent_dirs(&norm, now_sec, &self.raw_event_log, true);
+        st.ensure_parent_dirs(
+            &norm,
+            now_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            true,
+        );
+        st.touch_parent_dir(&norm, now_sec);
+        let flags = st
+            .entries
+            .get(&norm)
+            .map_or_else(Flags::empty, |e| e.flags.clone());
         let mut entry = RawEntry {
             path: norm.clone(),
             kind: RawEntryKind::Resource {
@@ -869,29 +980,62 @@ impl CollectionStore {
             b3,
             size,
             mtime_sec: now_sec,
-            flags: Flags::empty(),
+            flags,
         };
         let seq = self.push_put_event(&mut entry, None);
         entry.version = seq;
-        st.entries.insert(norm, entry);
+        st.entries.insert(norm.clone(), entry);
+        (Some(norm), true)
     }
 
-    fn hydrate_record_entry(&self, st: &mut StoreState, rec: RecordView, now_sec: i64) {
+    fn reconcile_hydrated_record(
+        &self,
+        st: &mut StoreState,
+        new_mem: &mut MemState,
+        rec: RecordView,
+        now_sec: i64,
+    ) -> (Option<String>, bool) {
         let Ok(norm) = normalize_rel_path(&rec.path) else {
-            return;
+            return (None, false);
         };
         let Some(source) = rec.document else {
-            return;
+            return (None, false);
         };
+        let rid = CoreUuid(rec.id.0);
+        new_mem.insert_record(rid, &norm, &source);
         let bytes = source.as_bytes();
         let b3 = b3_hash(bytes);
+        if let Some(old) = st.entries.get_mut(&norm)
+            && old.b3 == b3
+            && let RawEntryKind::Record {
+                remote_id,
+                revision,
+                ..
+            } = &mut old.kind
+        {
+            *remote_id = rec.id;
+            *revision = rec.revision;
+            return (Some(norm), false);
+        }
+        st.pending_empty_creates.remove(&norm);
+        st.pending_truncates.remove(&norm);
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let rid = CoreUuid(rec.id.0);
         let mtime_sec = rec.mtime.map_or(now_sec, ms_to_sec);
-        st.mem_state.insert_record(rid, &norm, &source);
         st.content_by_b3
             .put(b3.clone(), Bytes::copy_from_slice(bytes));
-        st.ensure_parent_dirs(&norm, mtime_sec, &self.raw_event_log, true);
+        st.ensure_parent_dirs(
+            &norm,
+            mtime_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            true,
+        );
+        st.touch_parent_dir(&norm, mtime_sec);
+        let flags = st
+            .entries
+            .get(&norm)
+            .map_or_else(Flags::empty, |e| e.flags.clone());
+        let mode = st.entries.get(&norm).map_or(0o644, |e| e.mode);
         let mut entry = RawEntry {
             path: norm.clone(),
             kind: RawEntryKind::Record {
@@ -901,37 +1045,64 @@ impl CollectionStore {
                 source: Arc::from(source),
             },
             version: 1,
-            mode: 0o644,
+            mode,
             b3,
             size,
             mtime_sec,
-            flags: Flags::empty(),
+            flags,
         };
         let seq = self.push_put_event(&mut entry, None);
         entry.version = seq;
-        st.entries.insert(norm, entry);
+        st.entries.insert(norm.clone(), entry);
+        (Some(norm), true)
     }
 
-    fn hydrate_file_entry(
+    fn reconcile_hydrated_file(
         &self,
         st: &mut StoreState,
         file: FileView,
         inline: Option<Bytes>,
         now_sec: i64,
-    ) {
+    ) -> (Option<String>, bool) {
         let Ok(norm) = normalize_rel_path(&file.path) else {
-            return;
+            return (None, false);
         };
         let b3 = inline.as_ref().map_or_else(
             || format!("sha256:{}", file.digest.to_hex()),
             |b| b3_hash(b),
         );
+        if let Some(old) = st.entries.get_mut(&norm)
+            && old.b3 == b3
+            && let RawEntryKind::File {
+                file_id, digest, ..
+            } = &mut old.kind
+        {
+            *file_id = file.id;
+            *digest = file.digest;
+            return (Some(norm), false);
+        }
+        st.pending_empty_creates.remove(&norm);
+        st.pending_truncates.remove(&norm);
         if let Some(ref b) = inline {
             st.blob_cache.put(norm.clone(), b.clone());
             st.content_by_b3.put(b3.clone(), b.clone());
+        } else {
+            st.blob_cache.remove(&norm);
         }
         let mtime_sec = file.mtime.map_or(now_sec, ms_to_sec);
-        st.ensure_parent_dirs(&norm, mtime_sec, &self.raw_event_log, true);
+        st.ensure_parent_dirs(
+            &norm,
+            mtime_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            true,
+        );
+        st.touch_parent_dir(&norm, mtime_sec);
+        let flags = st
+            .entries
+            .get(&norm)
+            .map_or_else(Flags::empty, |e| e.flags.clone());
+        let mode = st.entries.get(&norm).map_or(0o644, |e| e.mode);
         let mut entry = RawEntry {
             path: norm.clone(),
             kind: RawEntryKind::File {
@@ -941,22 +1112,23 @@ impl CollectionStore {
                 inline_bytes: inline,
             },
             version: 1,
-            mode: 0o644,
+            mode,
             b3,
             size: file.size,
             mtime_sec,
-            flags: Flags::empty(),
+            flags,
         };
         let seq = self.push_put_event(&mut entry, None);
         entry.version = seq;
-        st.entries.insert(norm, entry);
+        st.entries.insert(norm.clone(), entry);
+        (Some(norm), true)
     }
 
     /// Apply an already-received [`ChangesPage`] (for example from a `ClientPush`
     /// frame) and return `true` if any local state changed.
     ///
     /// # Errors
-    /// Returns [`VfsError`] if a reset triggers re-hydration that fails.
+    /// Returns [`VfsError`] if fetching remote changes or reset re-hydration fails.
     pub async fn apply_changes_page(&self, page: ChangesPage) -> VfsResult<bool> {
         let _guard = self.sync_mutex.lock().await;
         if page.reset {
@@ -965,7 +1137,7 @@ impl CollectionStore {
         }
         let mut any_changed = false;
         for (norm, ev) in coalesce_changes_by_path(page.changes) {
-            if self.apply_remote_change(&norm, &ev).await {
+            if self.apply_remote_change(&norm, &ev).await? {
                 any_changed = true;
             }
         }
@@ -1025,7 +1197,7 @@ impl CollectionStore {
 
         let mut any_changed = false;
         for (norm, ev) in coalesce_changes_by_path(resp.changes) {
-            if self.apply_remote_change(&norm, &ev).await {
+            if self.apply_remote_change(&norm, &ev).await? {
                 any_changed = true;
             }
         }
@@ -1041,69 +1213,204 @@ impl CollectionStore {
         Ok(any_changed)
     }
 
-    async fn apply_remote_change(&self, norm: &str, ev: &Change) -> bool {
-        match self.refresh_remote_entry(norm).await {
-            RemoteRefresh::Updated => true,
-            RemoteRefresh::Unchanged => false,
-            RemoteRefresh::Missing => {
-                if matches!(ev.kind, ChangeKind::Remove) {
-                    let removed = {
-                        let mut st = self.state.write().await;
-                        st.apply_remove_entry(norm).is_some()
-                    };
-                    if removed {
-                        self.push_del_event(&to_dotfs_path(norm), None);
-                        return true;
-                    }
+    async fn apply_remote_change(&self, norm: &str, ev: &Change) -> VfsResult<bool> {
+        match ev.kind {
+            ChangeKind::Remove => {
+                let mut st = self.state.write().await;
+                if st.pending_empty_creates.contains(norm) {
+                    drop(st);
+                    return Ok(false);
                 }
-                false
+                if st.apply_remove_entry(norm).is_some() {
+                    st.touch_parent_dir(norm, now_epoch_sec());
+                    st.prune_orphan_dir_meta();
+                    drop(st);
+                    self.push_del_event(&to_dotfs_path(norm), None);
+                    return Ok(true);
+                }
+                drop(st);
+                Ok(false)
             }
+            ChangeKind::Put => match self.refresh_remote_entry(norm, ev.entity).await? {
+                RemoteRefresh::Updated => Ok(true),
+                RemoteRefresh::Unchanged | RemoteRefresh::Missing => Ok(false),
+            },
         }
     }
 
-    async fn refresh_remote_entry(&self, norm: &str) -> RemoteRefresh {
+    async fn refresh_remote_entry(
+        &self,
+        norm: &str,
+        entity: Option<ChangeEntity>,
+    ) -> VfsResult<RemoteRefresh> {
+        if matches!(entity, Some(ChangeEntity::File)) {
+            if let Some(res) = self.try_refresh_file(norm).await? {
+                return Ok(res);
+            }
+            if let Some(res) = self.try_refresh_record(norm).await? {
+                return Ok(res);
+            }
+            if let Some(res) = self.try_refresh_resource(norm).await? {
+                return Ok(res);
+            }
+            return Ok(RemoteRefresh::Missing);
+        }
+
+        if let Some(res) = self.try_refresh_record(norm).await? {
+            return Ok(res);
+        }
+        if let Some(res) = self.try_refresh_resource(norm).await? {
+            return Ok(res);
+        }
+        if let Some(res) = self.try_refresh_file(norm).await? {
+            return Ok(res);
+        }
+        Ok(RemoteRefresh::Missing)
+    }
+
+    async fn try_refresh_record(&self, norm: &str) -> VfsResult<Option<RemoteRefresh>> {
         let include = Include {
             effective: Some(false),
             body: Some(false),
             document: Some(true),
             diagnostics: Some(false),
         };
-        if let Ok(rec) = self
+        match self
             .client
             .get(RecordTarget::Path(norm.to_owned()), include)
             .await
-            && let Some(source) = rec.document
         {
-            return if self
-                .store_remote_record(norm, rec.id, rec.revision, source, rec.mtime)
-                .await
-            {
-                RemoteRefresh::Updated
-            } else {
-                RemoteRefresh::Unchanged
-            };
+            Ok(rec) => {
+                let Some(source) = rec.document else {
+                    return Ok(None);
+                };
+                let changed = self
+                    .store_remote_record(norm, rec.id, rec.revision, source, rec.mtime)
+                    .await;
+                Ok(Some(if changed {
+                    RemoteRefresh::Updated
+                } else {
+                    RemoteRefresh::Unchanged
+                }))
+            }
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(VfsError::from_client(err)),
         }
-        if let Ok(res) = self.client.get_resource(norm).await
-            && let Some(source) = res.text
-        {
-            return if self.store_remote_resource(norm, source).await {
-                RemoteRefresh::Updated
-            } else {
-                RemoteRefresh::Unchanged
-            };
+    }
+
+    async fn try_refresh_resource(&self, norm: &str) -> VfsResult<Option<RemoteRefresh>> {
+        match self.client.get_resource(norm).await {
+            Ok(res) => {
+                let Some(source) = res.text else {
+                    return Ok(None);
+                };
+                let changed = self.store_remote_resource(norm, source).await;
+                Ok(Some(if changed {
+                    RemoteRefresh::Updated
+                } else {
+                    RemoteRefresh::Unchanged
+                }))
+            }
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(VfsError::from_client(err)),
         }
-        if let Ok(file) = self
+    }
+
+    async fn try_refresh_file(&self, norm: &str) -> VfsResult<Option<RemoteRefresh>> {
+        match self
             .client
             .get_file(RecordTarget::Path(norm.to_owned()))
             .await
         {
-            return if self.store_remote_file(norm, file).await {
-                RemoteRefresh::Updated
-            } else {
-                RemoteRefresh::Unchanged
-            };
+            Ok(file) => {
+                let changed = self.store_remote_file(norm, file).await?;
+                Ok(Some(if changed {
+                    RemoteRefresh::Updated
+                } else {
+                    RemoteRefresh::Unchanged
+                }))
+            }
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(VfsError::from_client(err)),
         }
-        RemoteRefresh::Missing
+    }
+
+    fn evict_stale_record_path(
+        &self,
+        st: &mut StoreState,
+        remote_id: B16,
+        new_norm: &str,
+        now_sec: i64,
+    ) -> bool {
+        let stale_paths: Vec<String> = st
+            .entries
+            .iter()
+            .filter_map(|(path, entry)| {
+                if path != new_norm
+                    && let RawEntryKind::Record {
+                        remote_id: existing_id,
+                        ..
+                    } = &entry.kind
+                    && *existing_id == remote_id
+                {
+                    Some(path.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if stale_paths.is_empty() {
+            return false;
+        }
+        for old_path in stale_paths {
+            st.pending_empty_creates.remove(&old_path);
+            st.pending_truncates.remove(&old_path);
+            st.blob_cache.remove(&old_path);
+            st.entries.remove(&old_path);
+            st.touch_parent_dir(&old_path, now_sec);
+            self.push_del_event(&to_dotfs_path(&old_path), None);
+        }
+        st.prune_orphan_dir_meta();
+        true
+    }
+
+    fn evict_stale_file_path(
+        &self,
+        st: &mut StoreState,
+        file_id: B16,
+        new_norm: &str,
+        now_sec: i64,
+    ) -> bool {
+        let stale_paths: Vec<String> = st
+            .entries
+            .iter()
+            .filter_map(|(path, entry)| {
+                if path != new_norm
+                    && let RawEntryKind::File {
+                        file_id: existing_id,
+                        ..
+                    } = &entry.kind
+                    && *existing_id == file_id
+                {
+                    Some(path.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if stale_paths.is_empty() {
+            return false;
+        }
+        for old_path in stale_paths {
+            st.pending_empty_creates.remove(&old_path);
+            st.pending_truncates.remove(&old_path);
+            st.blob_cache.remove(&old_path);
+            st.entries.remove(&old_path);
+            st.touch_parent_dir(&old_path, now_sec);
+            self.push_del_event(&to_dotfs_path(&old_path), None);
+        }
+        st.prune_orphan_dir_meta();
+        true
     }
 
     async fn store_remote_record(
@@ -1117,14 +1424,27 @@ impl CollectionStore {
         let now_sec = now_epoch_sec();
         let bytes = source.as_bytes();
         let b3 = b3_hash(bytes);
-        let mut st = self.state.write().await;
-        if st.entries.get(norm).is_some_and(|old| old.b3 == b3) {
-            drop(st);
-            return false;
-        }
-        let rid = CoreUuid(remote_id.0);
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let mtime_sec = mtime.map_or(now_sec, ms_to_sec);
+        let rid = CoreUuid(remote_id.0);
+        let mut st = self.state.write().await;
+        let evicted = self.evict_stale_record_path(&mut st, remote_id, norm, now_sec);
+        if let Some(old) = st.entries.get_mut(norm)
+            && old.b3 == b3
+            && let RawEntryKind::Record {
+                remote_id: old_rid,
+                revision: old_rev,
+                ..
+            } = &mut old.kind
+        {
+            *old_rid = remote_id;
+            *old_rev = revision;
+            st.mem_state.insert_record(rid, norm, &source);
+            drop(st);
+            return evicted;
+        }
+        st.pending_empty_creates.remove(norm);
+        st.pending_truncates.remove(norm);
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let flags = st
             .entries
             .get(norm)
@@ -1133,7 +1453,14 @@ impl CollectionStore {
         st.mem_state.insert_record(rid, norm, &source);
         st.content_by_b3
             .put(b3.clone(), Bytes::copy_from_slice(bytes));
-        st.ensure_parent_dirs(norm, mtime_sec, &self.raw_event_log, true);
+        st.ensure_parent_dirs(
+            norm,
+            mtime_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            true,
+        );
+        st.touch_parent_dir(norm, mtime_sec);
         let mut entry = RawEntry {
             path: norm.to_owned(),
             kind: RawEntryKind::Record {
@@ -1161,15 +1488,31 @@ impl CollectionStore {
         let bytes = source.as_bytes();
         let b3 = b3_hash(bytes);
         let mut st = self.state.write().await;
-        if st.entries.get(norm).is_some_and(|old| old.b3 == b3) {
+        if let Some(old) = st.entries.get(norm)
+            && old.b3 == b3
+            && matches!(old.kind, RawEntryKind::Resource { .. })
+        {
             drop(st);
             return false;
         }
+        st.pending_empty_creates.remove(norm);
+        st.pending_truncates.remove(norm);
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         st.mem_state.insert_resource(norm, &source);
         st.content_by_b3
             .put(b3.clone(), Bytes::copy_from_slice(bytes));
-        st.ensure_parent_dirs(norm, now_sec, &self.raw_event_log, true);
+        st.ensure_parent_dirs(
+            norm,
+            now_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            true,
+        );
+        st.touch_parent_dir(norm, now_sec);
+        let flags = st
+            .entries
+            .get(norm)
+            .map_or_else(Flags::empty, |e| e.flags.clone());
         let mut entry = RawEntry {
             path: norm.to_owned(),
             kind: RawEntryKind::Resource {
@@ -1180,7 +1523,7 @@ impl CollectionStore {
             b3,
             size,
             mtime_sec: now_sec,
-            flags: Flags::empty(),
+            flags,
         };
         let seq = self.push_put_event(&mut entry, None);
         entry.version = seq;
@@ -1189,13 +1532,17 @@ impl CollectionStore {
         true
     }
 
-    async fn store_remote_file(&self, norm: &str, file: FileView) -> bool {
+    async fn store_remote_file(&self, norm: &str, file: FileView) -> VfsResult<bool> {
         let inline = if file.size <= MAX_HYDRATE_BLOB_BYTES {
-            self.client
+            match self
+                .client
                 .read_file(RecordTarget::Path(norm.to_owned()), None, None)
                 .await
-                .ok()
-                .map(|(_, b)| Bytes::from(b))
+            {
+                Ok((_, b)) => Some(Bytes::from(b)),
+                Err(err) if err.is_not_found() => None,
+                Err(err) => return Err(VfsError::from_client(err)),
+            }
         } else {
             None
         };
@@ -1204,11 +1551,22 @@ impl CollectionStore {
             || format!("sha256:{}", file.digest.to_hex()),
             |b| b3_hash(b),
         );
+        let mtime_sec = file.mtime.map_or(now_sec, ms_to_sec);
         let mut st = self.state.write().await;
-        if st.entries.get(norm).is_some_and(|old| old.b3 == b3) {
+        let evicted = self.evict_stale_file_path(&mut st, file.id, norm, now_sec);
+        if let Some(old) = st.entries.get_mut(norm)
+            && old.b3 == b3
+            && let RawEntryKind::File {
+                file_id, digest, ..
+            } = &mut old.kind
+        {
+            *file_id = file.id;
+            *digest = file.digest;
             drop(st);
-            return false;
+            return Ok(evicted);
         }
+        st.pending_empty_creates.remove(norm);
+        st.pending_truncates.remove(norm);
         if let Some(ref b) = inline {
             st.blob_cache.put(norm.to_owned(), b.clone());
             st.content_by_b3.put(b3.clone(), b.clone());
@@ -1220,8 +1578,14 @@ impl CollectionStore {
             .get(norm)
             .map_or_else(Flags::empty, |e| e.flags.clone());
         let mode = st.entries.get(norm).map_or(0o644, |e| e.mode);
-        let mtime_sec = file.mtime.map_or(now_sec, ms_to_sec);
-        st.ensure_parent_dirs(norm, mtime_sec, &self.raw_event_log, true);
+        st.ensure_parent_dirs(
+            norm,
+            mtime_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            true,
+        );
+        st.touch_parent_dir(norm, mtime_sec);
         let mut entry = RawEntry {
             path: norm.to_owned(),
             kind: RawEntryKind::File {
@@ -1241,7 +1605,7 @@ impl CollectionStore {
         entry.version = seq;
         st.entries.insert(norm.to_owned(), entry);
         drop(st);
-        true
+        Ok(true)
     }
 
     /// Spawn a background task listening for push notifications, polling at
@@ -1362,6 +1726,7 @@ impl CollectionStore {
                     size: stat.size,
                     version: stat.version,
                     mtime_sec: stat.mtime_sec,
+                    mtime_nsec: stat.mtime_nsec,
                     b3: stat.b3,
                     flags: stat.flags,
                 });
@@ -1394,6 +1759,7 @@ impl CollectionStore {
                 size: 0,
                 version: stat.version,
                 mtime_sec: stat.mtime_sec,
+                mtime_nsec: stat.mtime_nsec,
                 b3: None,
                 flags: stat.flags,
             });
@@ -1588,7 +1954,14 @@ impl CollectionStore {
             return Err(VfsError::NotFound(parent.to_owned()));
         }
         let b3 = b3_hash(&[]);
-        st.ensure_parent_dirs(&norm, now_sec, &self.raw_event_log, true);
+        st.ensure_parent_dirs(
+            &norm,
+            now_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            true,
+        );
+        st.touch_parent_dir(&norm, now_sec);
         st.pending_empty_creates.insert(norm.clone());
         st.pending_truncates.remove(&norm);
         st.content_by_b3.put(b3.clone(), Bytes::new());
@@ -1862,7 +2235,14 @@ impl CollectionStore {
         st.diagnostics.clear_rejection_for_path(norm);
         st.mem_state.insert_record(rid, norm, effective_text);
         st.content_by_b3.put(b3.clone(), effective_bytes);
-        st.ensure_parent_dirs(norm, mtime_sec, &self.raw_event_log, true);
+        st.ensure_parent_dirs(
+            norm,
+            mtime_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            true,
+        );
+        st.touch_parent_dir(norm, mtime_sec);
         let mut entry = RawEntry {
             path: norm.to_owned(),
             kind: RawEntryKind::Record {
@@ -1931,7 +2311,14 @@ impl CollectionStore {
         st.diagnostics.clear_rejection_for_path(norm);
         st.blob_cache.put(norm.to_owned(), bytes.clone());
         st.content_by_b3.put(b3.clone(), bytes.clone());
-        st.ensure_parent_dirs(norm, mtime_sec, &self.raw_event_log, true);
+        st.ensure_parent_dirs(
+            norm,
+            mtime_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            true,
+        );
+        st.touch_parent_dir(norm, mtime_sec);
         let mut entry = RawEntry {
             path: norm.to_owned(),
             kind: RawEntryKind::File {
@@ -2071,12 +2458,7 @@ impl CollectionStore {
         }
 
         st.virtual_dirs.insert(norm.to_owned());
-        let mut meta = DirMeta {
-            mode: mode & 0o7777,
-            version: 1,
-            mtime_sec: now_sec,
-            flags: Flags::empty(),
-        };
+        let mut meta = DirMeta::new(mode & 0o7777, 1, now_sec, Flags::empty());
         let dev_owned = dev.map(str::to_owned);
         let raw_entry = meta.to_index_entry(norm);
         let root_entry = prefix_index_entry(&raw_entry, "raw");
@@ -2100,6 +2482,7 @@ impl CollectionStore {
             }
         });
         st.dir_meta.insert(norm.to_owned(), meta);
+        st.touch_parent_dir(norm, now_sec);
         let stat = st.dir_stat(norm);
         drop(st);
         let _ = self.change_tx.send(seq);
@@ -2236,6 +2619,8 @@ impl CollectionStore {
                 let _ = st.apply_remove_entry(norm);
             }
         }
+        st.touch_parent_dir(norm, now_epoch_sec());
+        st.prune_orphan_dir_meta();
         let seq = self.push_del_event(&to_dotfs_path(norm), dev);
         drop(st);
         seq
@@ -2452,7 +2837,13 @@ impl CollectionStore {
         if let Some(b) = cached {
             st.blob_cache.put(new_norm.to_owned(), b);
         }
-        st.ensure_parent_dirs(new_norm, now_sec, &self.raw_event_log, false);
+        st.ensure_parent_dirs(
+            new_norm,
+            now_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            false,
+        );
         let seq = self.push_mv_event(&old_dot, &new_dot, dev);
         let mut moved = entry;
         new_norm.clone_into(&mut moved.path);
@@ -2464,8 +2855,11 @@ impl CollectionStore {
         {
             st.mem_state.insert_record(*record_id, new_norm, source);
         }
+        st.entries.insert(new_norm.to_owned(), moved.clone());
+        st.touch_parent_dir(old_norm, now_sec);
+        st.touch_parent_dir(new_norm, now_sec);
+        st.prune_orphan_dir_meta();
         let stat = st.entry_stat(new_norm, &moved);
-        st.entries.insert(new_norm.to_owned(), moved);
         drop(st);
         let _ = self.change_tx.send(seq);
         Ok(stat)
@@ -2492,7 +2886,13 @@ impl CollectionStore {
         let old_dot = to_dotfs_path(old_norm);
         let new_dot = to_dotfs_path(new_norm);
         let mut st = self.state.write().await;
-        st.ensure_parent_dirs(new_norm, now_sec, &self.raw_event_log, false);
+        st.ensure_parent_dirs(
+            new_norm,
+            now_sec,
+            &self.raw_event_log,
+            &self.root_event_log,
+            false,
+        );
         let seq = self.push_mv_event(&old_dot, &new_dot, dev);
 
         for mut c in children {
@@ -2521,9 +2921,14 @@ impl CollectionStore {
 
         st.virtual_dirs.remove(new_norm);
         st.dir_meta.remove(new_norm);
+        let root_old = st.dir_meta.remove(old_norm);
         for vd in vdirs {
             st.virtual_dirs.remove(&vd);
-            let old_meta = st.dir_meta.remove(&vd);
+            let old_meta = if vd == old_norm {
+                root_old.clone()
+            } else {
+                st.dir_meta.remove(&vd)
+            };
             let new_vd = if vd == old_norm {
                 new_norm.to_owned()
             } else {
@@ -2532,15 +2937,26 @@ impl CollectionStore {
             st.virtual_dirs.insert(new_vd.clone());
             st.dir_meta.insert(
                 new_vd,
-                DirMeta {
-                    mode: old_meta.as_ref().map_or(0o755, |m| m.mode),
-                    version: seq,
-                    mtime_sec: now_sec,
-                    flags: old_meta.map_or_else(Flags::empty, |m| m.flags),
-                },
+                DirMeta::new(
+                    old_meta.as_ref().map_or(0o755, |m| m.mode),
+                    seq,
+                    now_sec,
+                    old_meta.map_or_else(Flags::empty, |m| m.flags),
+                ),
             );
         }
+        st.dir_meta.entry(new_norm.to_owned()).or_insert_with(|| {
+            DirMeta::new(
+                root_old.as_ref().map_or(0o755, |m| m.mode),
+                seq,
+                now_sec,
+                root_old.map_or_else(Flags::empty, |m| m.flags),
+            )
+        });
         st.virtual_dirs.insert(new_norm.to_owned());
+        st.touch_parent_dir(old_norm, now_sec);
+        st.touch_parent_dir(new_norm, now_sec);
+        st.prune_orphan_dir_meta();
         let dir_stat = st.dir_stat(new_norm);
         drop(st);
         let _ = self.change_tx.send(seq);

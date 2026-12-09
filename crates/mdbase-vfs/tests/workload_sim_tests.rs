@@ -512,6 +512,32 @@ impl P9LClient {
         Ok((size, vers))
     }
 
+    async fn getattr_size_vers_mtime(
+        &mut self,
+        fid: u32,
+    ) -> Result<(u64, u32, (u64, u64)), WireErr> {
+        let mut body = Vec::with_capacity(12);
+        put_u32(&mut body, fid);
+        put_u64(&mut body, P9_STATS_BASIC);
+        let payload = self.rpc_expect(TGETATTR, RGETATTR, &body).await?;
+        let mut cur = WireCursor::new(&payload);
+        let _valid = cur.take_u64()?;
+        let (_qtype, vers, _qpath) = cur.take_qid()?;
+        let _mode = cur.take_u32()?;
+        let _uid = cur.take_u32()?;
+        let _gid = cur.take_u32()?;
+        let _nlink = cur.take_u64()?;
+        let _rdev = cur.take_u64()?;
+        let size = cur.take_u64()?;
+        let _blksize = cur.take_u64()?;
+        let _blocks = cur.take_u64()?;
+        let _atime_sec = cur.take_u64()?;
+        let _atime_nsec = cur.take_u64()?;
+        let sec = cur.take_u64()?;
+        let nanos = cur.take_u64()?;
+        Ok((size, vers, (sec, nanos)))
+    }
+
     async fn symlink(&mut self, dfid: u32, name: &str, target: &str) -> Result<(), WireErr> {
         let mut body = Vec::new();
         put_u32(&mut body, dfid);
@@ -1977,4 +2003,158 @@ async fn run_micro_save_flow() -> Result<(), String> {
 async fn micro_editor_9p2000l_save_with_linux_tfsync() {
     let res = run_micro_save_flow().await;
     assert!(res.is_ok(), "micro editor save flow failed: {res:?}");
+}
+
+async fn p9_read_path(cli: &mut P9LClient, path: &str) -> Result<Vec<u8>, String> {
+    let fid = cli
+        .walk_path(path)
+        .await
+        .map_err(|e| format!("walk {path}: {e}"))?;
+    let res = async {
+        cli.lopen(fid, O_RDONLY).await?;
+        cli.read_to_end(fid, 65_536).await
+    }
+    .await;
+    let _ = cli.clunk(fid).await;
+    res.map_err(|e| format!("read {path}: {e}"))
+}
+
+async fn p9_getattr_path(
+    cli: &mut P9LClient,
+    path: &str,
+) -> Result<(u64, u32, (u64, u64)), String> {
+    let fid = cli
+        .walk_path(path)
+        .await
+        .map_err(|e| format!("walk {path}: {e}"))?;
+    let res = cli.getattr_size_vers_mtime(fid).await;
+    let _ = cli.clunk(fid).await;
+    res.map_err(|e| format!("getattr {path}: {e}"))
+}
+
+async fn verify_remote_create_and_rename(
+    replica: &MockReplica,
+    vfs: &MdbaseVfs,
+    cli: &mut P9LClient,
+) -> Result<(), String> {
+    let (_s0, vers_before, mtime_before) = p9_getattr_path(cli, "raw").await?;
+    let draft = "---\ntitle: Draft\n---\nhello\n";
+    replica.put_record_external("Untitled.md", draft).await;
+    if !vfs
+        .sync_once()
+        .await
+        .map_err(|e| format!("sync1 failed: {e}"))?
+    {
+        return Err("sync1 expected changes after remote put".to_owned());
+    }
+    if p9_read_path(cli, "raw/Untitled.md").await? != draft.as_bytes() {
+        return Err("raw/Untitled.md content mismatch".to_owned());
+    }
+    let (_s1, vers_after, mtime_after) = p9_getattr_path(cli, "raw").await?;
+    if vers_after != vers_before || mtime_after <= mtime_before {
+        return Err(format!(
+            "/raw metadata mismatch: ({vers_before},{mtime_before:?}) -> ({vers_after},{mtime_after:?})"
+        ));
+    }
+
+    replica
+        .rename_record_external("Untitled.md", "notes/final.md")
+        .await;
+    vfs.sync_once()
+        .await
+        .map_err(|e| format!("sync2 failed: {e}"))?;
+    if let Ok(ghost) = cli.walk_path("raw/Untitled.md").await {
+        let _ = cli.clunk(ghost).await;
+        return Err("stale ghost raw/Untitled.md survived".to_owned());
+    }
+    if p9_read_path(cli, "raw/notes/final.md").await? != draft.as_bytes() {
+        return Err("raw/notes/final.md content mismatch".to_owned());
+    }
+    let idx = String::from_utf8(p9_read_path(cli, ".fs/index").await?)
+        .map_err(|e| format!(".fs/index utf8: {e}"))?;
+    if !idx.contains("/raw/notes ")
+        || !idx.contains("/raw/notes/final.md ")
+        || idx.contains("Untitled.md")
+    {
+        return Err(format!("unexpected /.fs/index after rename:\n{idx}"));
+    }
+    Ok(())
+}
+
+async fn verify_transient_error_and_hibernation_reset(
+    replica: &MockReplica,
+    vfs: &MdbaseVfs,
+    cli: &mut P9LClient,
+) -> Result<(), String> {
+    let wip_dir = cli
+        .walk_path("raw")
+        .await
+        .map_err(|e| format!("walk raw for wip: {e}"))?;
+    let cr_res = cli.lcreate(wip_dir, "local-wip.md", O_RDWR, 0o644).await;
+    let _ = cli.clunk(wip_dir).await;
+    cr_res.map_err(|e| format!("lcreate raw/local-wip.md: {e}"))?;
+
+    let (_sf, final_vers_before, _mf) = p9_getattr_path(cli, "raw/notes/final.md").await?;
+    replica.fail_next_get_calls(1).await;
+    replica
+        .put_record_external("inbox/second.md", "---\n---\ntwo\n")
+        .await;
+    if vfs.sync_once().await.is_ok() {
+        return Err("sync3 should fail on injected get error".to_owned());
+    }
+    if !vfs
+        .sync_once()
+        .await
+        .map_err(|e| format!("sync3 retry failed: {e}"))?
+    {
+        return Err("sync3 retry expected changes after cursor preservation".to_owned());
+    }
+    if p9_read_path(cli, "raw/inbox/second.md").await? != b"---\n---\ntwo\n" {
+        return Err("raw/inbox/second.md missing after retry".to_owned());
+    }
+
+    replica.rotate_instance_external().await;
+    replica
+        .put_record_external("after-wake.md", "---\n---\nwoke\n")
+        .await;
+    if !vfs
+        .sync_once()
+        .await
+        .map_err(|e| format!("sync4 wake reset failed: {e}"))?
+    {
+        return Err("sync4 expected changes after DO wake reset".to_owned());
+    }
+    if p9_read_path(cli, "raw/after-wake.md").await? != b"---\n---\nwoke\n" {
+        return Err("raw/after-wake.md missing after DO wake reset".to_owned());
+    }
+    let (_sf2, final_vers_after, _mf2) = p9_getattr_path(cli, "raw/notes/final.md").await?;
+    if final_vers_after != final_vers_before {
+        return Err(format!(
+            "unchanged file Qid.version churned across DO reset: {final_vers_before} -> {final_vers_after}"
+        ));
+    }
+    if !p9_read_path(cli, "raw/local-wip.md").await?.is_empty() {
+        return Err("PendingCreate raw/local-wip.md should stay empty across DO reset".to_owned());
+    }
+    Ok(())
+}
+
+async fn run_remote_editor_sync_scenarios() -> Result<(), String> {
+    let replica = MockReplica::new();
+    let client = replica
+        .connect()
+        .await
+        .map_err(|e| format!("mock connect failed: {e}"))?;
+    let vfs = MdbaseVfs::connect_and_hydrate(client)
+        .await
+        .map_err(|e| format!("hydrate failed: {e}"))?;
+    let mut cli = P9LClient::connect(vfs.service(), "").await?;
+    verify_remote_create_and_rename(&replica, &vfs, &mut cli).await?;
+    verify_transient_error_and_hibernation_reset(&replica, &vfs, &mut cli).await
+}
+
+#[tokio::test]
+async fn remote_editor_new_file_rename_hibernation_reset_and_transient_error_over_9p() {
+    let res = run_remote_editor_sync_scenarios().await;
+    assert!(res.is_ok(), "remote editor sync scenarios failed: {res:?}");
 }

@@ -1127,6 +1127,13 @@ impl Session {
             let next_off = u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX);
             let encoded = encode_dirent_9p_l(qid, next_off, &name);
             if out.len().saturating_add(encoded.len()) > max_bytes {
+                if out.is_empty() {
+                    return encode_err(
+                        dialect,
+                        tag,
+                        &Error::invalid("readdir count smaller than directory entry"),
+                    );
+                }
                 break;
             }
             out.extend_from_slice(&encoded);

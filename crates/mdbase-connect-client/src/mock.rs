@@ -64,8 +64,25 @@ struct PendingUpload {
     chunks: BTreeMap<u64, Vec<u8>>,
 }
 
+fn format_cursor(instance: u64, view_version: u64) -> String {
+    format!("{instance}:{view_version}")
+}
+
+fn parse_cursor(raw: &str, current_instance: u64) -> Option<(u64, u64)> {
+    if let Some((inst_s, ver_s)) = raw.split_once(':') {
+        let inst = inst_s.parse::<u64>().ok()?;
+        let ver = ver_s.parse::<u64>().ok()?;
+        Some((inst, ver))
+    } else if current_instance == 1 {
+        raw.parse::<u64>().ok().map(|ver| (1, ver))
+    } else {
+        None
+    }
+}
+
 struct MockState {
     collection_id: B16,
+    instance: u64,
     seq: u64,
     view_version: u64,
     now_ms: i64,
@@ -78,12 +95,14 @@ struct MockState {
     next_stream_id: u64,
     watchers: Vec<mpsc::Sender<ClientFrame>>,
     chunk_size: usize,
+    fail_get_remaining: usize,
 }
 
 impl MockState {
     fn new() -> Self {
         Self {
             collection_id: new_uuid_v7(),
+            instance: 1,
             seq: 1,
             view_version: 1,
             now_ms: 1_765_000_000_000,
@@ -96,6 +115,7 @@ impl MockState {
             next_stream_id: 1,
             watchers: Vec::new(),
             chunk_size: 4096,
+            fail_get_remaining: 0,
         }
     }
 
@@ -110,7 +130,7 @@ impl MockState {
         if changes.is_empty() {
             return;
         }
-        let cursor = self.view_version.to_string();
+        let cursor = format_cursor(self.instance, self.view_version);
         self.changes_log.extend(changes.clone());
         let page = ChangesPage {
             changes,
@@ -329,6 +349,60 @@ impl MockReplica {
             .await;
         }
         drop(s);
+    }
+
+    /// Out-of-band record rename (preserves record UUID across path move).
+    pub async fn rename_record_external(&self, old_path: &str, new_path: &str) -> Option<B16> {
+        let mut s = self.state.write().await;
+        let old = s.records.remove(old_path)?;
+        let id = old.id;
+        let ver = s.bump_version();
+        let types = infer_types(new_path);
+        let moved = MockRecord {
+            id,
+            path: new_path.to_owned(),
+            document: old.document,
+            revision: old.revision,
+            types: types.clone(),
+            seq: s.seq,
+            mtime_ms: s.now_ms,
+        };
+        s.records.insert(new_path.to_owned(), moved);
+        s.emit_changes(vec![
+            Change {
+                id,
+                path: old_path.to_owned(),
+                kind: ChangeKind::Remove,
+                version: ver,
+                entity: Some(ChangeEntity::Record),
+                types: Some(old.types),
+            },
+            Change {
+                id,
+                path: new_path.to_owned(),
+                kind: ChangeKind::Put,
+                version: ver,
+                entity: Some(ChangeEntity::Record),
+                types: Some(types),
+            },
+        ])
+        .await;
+        drop(s);
+        Some(id)
+    }
+
+    /// Simulate Cloudflare Durable Object hibernation wake (`instance` rotation + empty log).
+    pub async fn rotate_instance_external(&self) {
+        let mut s = self.state.write().await;
+        s.instance = s.instance.saturating_add(1);
+        s.view_version = 1;
+        s.changes_log.clear();
+        s.watchers.clear();
+    }
+
+    /// Inject transient `unavailable` errors on the next `count` `get` RPC calls.
+    pub async fn fail_next_get_calls(&self, count: usize) {
+        self.state.write().await.fail_get_remaining = count;
     }
 
     /// Connect directly via an in-memory `FrameChannel` and return a `(ConnectedSession, kill_tx)`
@@ -658,20 +732,7 @@ impl MockReplica {
                 }
                 .to_cbor())
             }
-            "get" => {
-                let target_c = cbor_req(map, 0, "target").map_err(|e| wire_problem(&e))?;
-                let inc = parse_include(cbor_opt(map, 1))?;
-                let rec = {
-                    let s = self.state.read().await;
-                    find_record(&s.records, target_c)?.clone()
-                };
-                let view = MockState::to_record_view(
-                    &rec,
-                    inc.document.unwrap_or(false),
-                    inc.body.unwrap_or(false),
-                );
-                Ok(view.to_cbor())
-            }
+            "get" => self.handle_get_rpc(map).await,
             "query" => {
                 let inc = parse_include(cbor_opt(map, 1))?;
                 let (records, as_of) = {
@@ -710,6 +771,40 @@ impl MockReplica {
                 "bad method",
             )),
         }
+    }
+
+    async fn handle_get_rpc(
+        &self,
+        map: &[(Cbor, Cbor)],
+    ) -> std::result::Result<Cbor, Box<Problem>> {
+        let inject_fail = {
+            let mut s = self.state.write().await;
+            if s.fail_get_remaining > 0 {
+                s.fail_get_remaining = s.fail_get_remaining.saturating_sub(1);
+                true
+            } else {
+                false
+            }
+        };
+        if inject_fail {
+            return Err(problem(
+                "unavailable",
+                Recovery::Retry,
+                "injected transient get failure",
+            ));
+        }
+        let target_c = cbor_req(map, 0, "target").map_err(|e| wire_problem(&e))?;
+        let inc = parse_include(cbor_opt(map, 1))?;
+        let rec = {
+            let s = self.state.read().await;
+            find_record(&s.records, target_c)?.clone()
+        };
+        let view = MockState::to_record_view(
+            &rec,
+            inc.document.unwrap_or(false),
+            inc.body.unwrap_or(false),
+        );
+        Ok(view.to_cbor())
     }
 
     async fn handle_file_meta_rpc(
@@ -1023,26 +1118,7 @@ impl MockReplica {
         push_tx: &mpsc::Sender<ClientFrame>,
     ) -> std::result::Result<Cbor, Box<Problem>> {
         match method {
-            "changes" => {
-                let watch = cbor_opt(map, 2)
-                    .map(bool::from_cbor)
-                    .transpose()
-                    .map_err(|e| problem("invalid_request", Recovery::FixRequest, &e.to_string()))?
-                    .unwrap_or(false);
-                let cursor = {
-                    let mut s = self.state.write().await;
-                    if watch {
-                        s.watchers.push(push_tx.clone());
-                    }
-                    s.view_version.to_string()
-                };
-                Ok(ChangesPage {
-                    changes: vec![],
-                    cursor,
-                    reset: false,
-                }
-                .to_cbor())
-            }
+            "changes" => self.handle_changes_rpc(map, push_tx).await,
             "list_resources" => {
                 let folder = cbor_opt(map, 0)
                     .map(String::from_cbor)
@@ -1103,6 +1179,77 @@ impl MockReplica {
                 "bad method",
             )),
         }
+    }
+
+    async fn handle_changes_rpc(
+        &self,
+        map: &[(Cbor, Cbor)],
+        push_tx: &mpsc::Sender<ClientFrame>,
+    ) -> std::result::Result<Cbor, Box<Problem>> {
+        let cursor_opt =
+            match cbor_opt(map, 0) {
+                None | Some(Cbor::Null) => None,
+                Some(c) => Some(String::from_cbor(c).map_err(|e| {
+                    problem("invalid_request", Recovery::FixRequest, &e.to_string())
+                })?),
+            };
+        let limit_opt = cbor_opt(map, 1)
+            .map(u64::from_cbor)
+            .transpose()
+            .map_err(|e| problem("invalid_request", Recovery::FixRequest, &e.to_string()))?
+            .unwrap_or(256);
+        let watch = cbor_opt(map, 2)
+            .map(bool::from_cbor)
+            .transpose()
+            .map_err(|e| problem("invalid_request", Recovery::FixRequest, &e.to_string()))?
+            .unwrap_or(false);
+
+        let page = {
+            let mut s = self.state.write().await;
+            if watch {
+                s.watchers.push(push_tx.clone());
+            }
+            let fresh = format_cursor(s.instance, s.view_version);
+            if let Some(raw_cursor) = cursor_opt {
+                match parse_cursor(&raw_cursor, s.instance) {
+                    Some((inst, ver)) if inst == s.instance && ver <= s.view_version => {
+                        let max_items = usize::try_from(limit_opt).unwrap_or(256).max(1);
+                        let mut matching: Vec<Change> = s
+                            .changes_log
+                            .iter()
+                            .filter(|ch| ch.version > ver)
+                            .cloned()
+                            .collect();
+                        let truncated = matching.len() > max_items;
+                        if truncated {
+                            matching.truncate(max_items);
+                        }
+                        let next_ver = if truncated {
+                            matching.last().map_or(ver, |c| c.version)
+                        } else {
+                            s.view_version
+                        };
+                        ChangesPage {
+                            changes: matching,
+                            cursor: format_cursor(s.instance, next_ver),
+                            reset: false,
+                        }
+                    }
+                    _ => ChangesPage {
+                        changes: vec![],
+                        cursor: fresh,
+                        reset: true,
+                    },
+                }
+            } else {
+                ChangesPage {
+                    changes: vec![],
+                    cursor: fresh,
+                    reset: false,
+                }
+            }
+        };
+        Ok(page.to_cbor())
     }
 
     async fn handle_submit_rpc(&self, params: &Cbor) -> std::result::Result<Cbor, Box<Problem>> {

@@ -3,14 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use false9::{BindOptions, Namespace, OpenFlags, RamFs, Service};
+use false9::{BindOptions, Namespace, OpenFlags, RamFs, Service, StatChanges, TimeChange};
 use false9_9p::wire::{
-    NONUNAME, P9_SETATTR_SIZE, P9_STATS_BASIC, RATTACH, RCLUNK, RCREATE, RERROR, RFLUSH, RFSYNC,
-    RGETATTR, RLCREATE, RLERROR, RLOPEN, RMKDIR, ROPEN, RREAD, RREADDIR, RREADLINK, RREMOVE,
-    RRENAMEAT, RSETATTR, RSTAT, RSTATFS, RSYMLINK, RUNLINKAT, RVERSION, RWALK, RWRITE, RWSTAT,
-    TATTACH, TCLUNK, TCREATE, TFLUSH, TFSYNC, TGETATTR, TLCREATE, TLOPEN, TMKDIR, TOPEN, TREAD,
-    TREADDIR, TREADLINK, TREMOVE, TRENAMEAT, TSETATTR, TSTAT, TSTATFS, TSYMLINK, TUNLINKAT,
-    TVERSION, TWALK, TWRITE, TWSTAT,
+    Dialect, NONUNAME, P9_SETATTR_MODE, P9_SETATTR_SIZE, P9_STATS_BASIC, RATTACH, RCLUNK, RCREATE,
+    RERROR, RFLUSH, RFSYNC, RGETATTR, RLCREATE, RLERROR, RLOPEN, RMKDIR, ROPEN, RREAD, RREADDIR,
+    RREADLINK, RREMOVE, RRENAMEAT, RSETATTR, RSTAT, RSTATFS, RSYMLINK, RUNLINKAT, RVERSION, RWALK,
+    RWRITE, RWSTAT, Request, RequestFrame, TATTACH, TCLUNK, TCREATE, TFLUSH, TFSYNC, TGETATTR,
+    TGETLOCK, TLCREATE, TLINK, TLOCK, TLOPEN, TMKDIR, TMKNOD, TOPEN, TREAD, TREADDIR, TREADLINK,
+    TREMOVE, TRENAME, TRENAMEAT, TSETATTR, TSTAT, TSTATFS, TSYMLINK, TUNLINKAT, TVERSION, TWALK,
+    TWRITE, TWSTAT, TXATTRCREATE, TXATTRWALK, decode_request,
 };
 use false9_9p::{serve_stream, serve_ws_with_listener};
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -573,7 +574,30 @@ async fn p9_2000l_getattr_lopen_and_readdir() {
     .unwrap();
     assert_eq!(rty, RREADDIR);
     assert_ne!(b.get_u32_le(), 0);
-    rpc(&mut client, TCLUNK, 23, |p| p.put_u32_le(5))
+    let tiny_req = build_frame(TREADDIR, 23, |p| {
+        p.put_u32_le(5);
+        p.put_u64_le(0);
+        p.put_u32_le(16);
+    });
+    client.write_all(&tiny_req).await.unwrap();
+    client.flush().await.unwrap();
+    let tiny_len = client.read_u32_le().await.unwrap();
+    let mut tiny_buf = vec![0u8; usize::try_from(tiny_len.saturating_sub(4)).unwrap()];
+    client.read_exact(&mut tiny_buf).await.unwrap();
+    let mut tiny_b = Bytes::from(tiny_buf);
+    assert_eq!(tiny_b.get_u8(), RLERROR);
+    assert_eq!(tiny_b.get_u16_le(), 23);
+    assert_eq!(tiny_b.get_u32_le(), 22);
+    let (eof_rty, _, mut eof_b) = rpc(&mut client, TREADDIR, 24, |p| {
+        p.put_u32_le(5);
+        p.put_u64_le(999);
+        p.put_u32_le(16);
+    })
+    .await
+    .unwrap();
+    assert_eq!(eof_rty, RREADDIR);
+    assert_eq!(eof_b.get_u32_le(), 0);
+    rpc(&mut client, TCLUNK, 25, |p| p.put_u32_le(5))
         .await
         .unwrap();
 
@@ -789,4 +813,333 @@ async fn websocket_binary_9p_aname_and_text_close_1003() {
     }
 
     srv_task.abort();
+}
+
+fn check_decode_l(ty: u8, tag: u16, build: impl FnOnce(&mut BytesMut), expected: Request) {
+    let frame = build_frame(ty, tag, build);
+    assert_eq!(
+        decode_request(frame, Dialect::L),
+        Ok(RequestFrame {
+            msg_type: ty,
+            tag,
+            msg: expected,
+        })
+    );
+}
+
+fn linux_v9fs_matrix_file_ops() {
+    check_decode_l(
+        TSTATFS,
+        1,
+        |p| p.put_u32_le(11),
+        Request::Statfs { fid: 11 },
+    );
+    check_decode_l(
+        TLOPEN,
+        2,
+        |p| {
+            p.put_u32_le(12);
+            p.put_u32_le(0o2002);
+        },
+        Request::Lopen {
+            fid: 12,
+            flags: 0o2002,
+        },
+    );
+    check_decode_l(
+        TLCREATE,
+        3,
+        |p| {
+            p.put_u32_le(13);
+            put_str(p, "note.md");
+            p.put_u32_le(2);
+            p.put_u32_le(0o644);
+            p.put_u32_le(1000);
+        },
+        Request::Lcreate {
+            fid: 13,
+            name: "note.md".to_owned(),
+            flags: 2,
+            mode: 0o644,
+            gid: 1000,
+        },
+    );
+    check_decode_l(
+        TSYMLINK,
+        4,
+        |p| {
+            p.put_u32_le(14);
+            put_str(p, "alias.md");
+            put_str(p, "note.md");
+            p.put_u32_le(1000);
+        },
+        Request::Symlink {
+            fid: 14,
+            name: "alias.md".to_owned(),
+            symtgt: "note.md".to_owned(),
+            gid: 1000,
+        },
+    );
+    check_decode_l(
+        TMKNOD,
+        5,
+        |p| {
+            p.put_u32_le(15);
+            put_str(p, "fifo0");
+            p.put_u32_le(0o10_644);
+            p.put_u32_le(1);
+            p.put_u32_le(3);
+            p.put_u32_le(100);
+        },
+        Request::Mknod {
+            dfid: 15,
+            name: "fifo0".to_owned(),
+            mode: 0o10_644,
+            major: 1,
+            minor: 3,
+            gid: 100,
+        },
+    );
+}
+
+fn linux_v9fs_matrix_attr_ops() {
+    check_decode_l(
+        TRENAME,
+        6,
+        |p| {
+            p.put_u32_le(16);
+            p.put_u32_le(17);
+            put_str(p, "moved.md");
+        },
+        Request::Rename {
+            fid: 16,
+            dfid: 17,
+            name: "moved.md".to_owned(),
+        },
+    );
+    check_decode_l(
+        TREADLINK,
+        7,
+        |p| p.put_u32_le(18),
+        Request::Readlink { fid: 18 },
+    );
+    check_decode_l(
+        TGETATTR,
+        8,
+        |p| {
+            p.put_u32_le(19);
+            p.put_u64_le(P9_STATS_BASIC);
+        },
+        Request::Getattr {
+            fid: 19,
+            request_mask: P9_STATS_BASIC,
+        },
+    );
+    check_decode_l(
+        TSETATTR,
+        9,
+        |p| {
+            p.put_u32_le(20);
+            p.put_u32_le(P9_SETATTR_MODE | P9_SETATTR_SIZE | 0x0000_0120);
+            p.put_u32_le(0o100_640);
+            p.put_u32_le(1000);
+            p.put_u32_le(1000);
+            p.put_u64_le(512);
+            p.put_u64_le(10);
+            p.put_u64_le(20);
+            p.put_u64_le(1_765_000_000);
+            p.put_u64_le(999);
+        },
+        Request::Setattr {
+            fid: 20,
+            changes: StatChanges {
+                perm: Some(0o640),
+                uid_num: None,
+                gid_num: None,
+                uname: None,
+                gname: None,
+                size: Some(512),
+                atime: None,
+                mtime: Some(TimeChange::Set {
+                    sec: 1_765_000_000,
+                    nsec: 999,
+                }),
+                ctime_now: false,
+                name: None,
+            },
+        },
+    );
+    check_decode_l(
+        TXATTRWALK,
+        10,
+        |p| {
+            p.put_u32_le(21);
+            p.put_u32_le(22);
+            put_str(p, "user.tag");
+        },
+        Request::Xattrwalk {
+            fid: 21,
+            newfid: 22,
+            name: "user.tag".to_owned(),
+        },
+    );
+    check_decode_l(
+        TXATTRCREATE,
+        11,
+        |p| {
+            p.put_u32_le(23);
+            put_str(p, "user.tag");
+            p.put_u64_le(16);
+            p.put_u32_le(1);
+        },
+        Request::Xattrcreate {
+            fid: 23,
+            name: "user.tag".to_owned(),
+            attr_size: 16,
+            flags: 1,
+        },
+    );
+}
+
+fn linux_v9fs_matrix_lock_sync_ops() {
+    check_decode_l(
+        TREADDIR,
+        12,
+        |p| {
+            p.put_u32_le(24);
+            p.put_u64_le(3);
+            p.put_u32_le(4096);
+        },
+        Request::Readdir {
+            fid: 24,
+            offset: 3,
+            count: 4096,
+        },
+    );
+    let fsync_frame = build_frame(TFSYNC, 13, |p| {
+        p.put_u32_le(25);
+        p.put_u32_le(1);
+    });
+    assert_eq!(fsync_frame.len(), 15);
+    assert_eq!(
+        decode_request(fsync_frame, Dialect::L),
+        Ok(RequestFrame {
+            msg_type: TFSYNC,
+            tag: 13,
+            msg: Request::Fsync { fid: 25 },
+        })
+    );
+    check_decode_l(
+        TLOCK,
+        14,
+        |p| {
+            p.put_u32_le(26);
+            p.put_u8(1);
+            p.put_u32_le(0);
+            p.put_u64_le(0);
+            p.put_u64_le(4096);
+            p.put_u32_le(4242);
+            put_str(p, "linux-v9fs");
+        },
+        Request::Lock {
+            fid: 26,
+            lock_type: 1,
+            flags: 0,
+            start: 0,
+            length: 4096,
+            proc_id: 4242,
+            client_id: "linux-v9fs".to_owned(),
+        },
+    );
+    check_decode_l(
+        TGETLOCK,
+        15,
+        |p| {
+            p.put_u32_le(27);
+            p.put_u8(2);
+            p.put_u64_le(0);
+            p.put_u64_le(64);
+            p.put_u32_le(4242);
+            put_str(p, "linux-v9fs");
+        },
+        Request::Getlock {
+            fid: 27,
+            lock_type: 2,
+            start: 0,
+            length: 64,
+            proc_id: 4242,
+            client_id: "linux-v9fs".to_owned(),
+        },
+    );
+}
+
+fn linux_v9fs_matrix_dir_ops() {
+    check_decode_l(
+        TLINK,
+        16,
+        |p| {
+            p.put_u32_le(28);
+            p.put_u32_le(29);
+            put_str(p, "hard.md");
+        },
+        Request::Link {
+            dfid: 28,
+            fid: 29,
+            name: "hard.md".to_owned(),
+        },
+    );
+    check_decode_l(
+        TMKDIR,
+        17,
+        |p| {
+            p.put_u32_le(30);
+            put_str(p, "sub");
+            p.put_u32_le(0o755);
+            p.put_u32_le(1000);
+        },
+        Request::Mkdir {
+            dfid: 30,
+            name: "sub".to_owned(),
+            mode: 0o755,
+            gid: 1000,
+        },
+    );
+    check_decode_l(
+        TRENAMEAT,
+        18,
+        |p| {
+            p.put_u32_le(31);
+            put_str(p, "a.md");
+            p.put_u32_le(32);
+            put_str(p, "b.md");
+        },
+        Request::Renameat {
+            olddirfid: 31,
+            oldname: "a.md".to_owned(),
+            newdirfid: 32,
+            newname: "b.md".to_owned(),
+        },
+    );
+    check_decode_l(
+        TUNLINKAT,
+        19,
+        |p| {
+            p.put_u32_le(33);
+            put_str(p, "gone.md");
+            p.put_u32_le(0x0200);
+        },
+        Request::Unlinkat {
+            dirfd: 33,
+            name: "gone.md".to_owned(),
+            flags: 0x0200,
+        },
+    );
+}
+
+#[test]
+fn linux_kernel_v9fs_wire_format_matrix() {
+    linux_v9fs_matrix_file_ops();
+    linux_v9fs_matrix_attr_ops();
+    linux_v9fs_matrix_lock_sync_ops();
+    linux_v9fs_matrix_dir_ops();
 }

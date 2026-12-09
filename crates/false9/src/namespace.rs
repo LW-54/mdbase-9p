@@ -7,7 +7,7 @@ use bytes::Bytes;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::dotfs::fsproto::{check_path, parent_path};
-use crate::error::{Error, Result};
+use crate::error::{Errno, Error, Result};
 use crate::service::{Fid, Service, validate_open_dir};
 use crate::types::{OpenFlags, Qid, Stat, StatChanges, StatFs, is_valid_component, qid_path};
 
@@ -399,6 +399,90 @@ impl RootDirFid {
 
         Err(Error::not_found(format!("missing {child_path}")))
     }
+
+    async fn resolve_layer_for_service(
+        ns_dir: &Self,
+        svc: &Arc<dyn Service>,
+        service_aname: &str,
+    ) -> Result<Option<(Arc<dyn Fid>, bool)>> {
+        if let Some(d) = ns_dir.delegated_fid().await {
+            return Ok(Some((d, false)));
+        }
+        let dst_path = ns_dir.state.lock().await.path.clone();
+        for layer in ns_dir.ns.layers_at(&dst_path).await {
+            if Arc::ptr_eq(&layer.service, svc) && layer.service_aname == service_aname {
+                let fid = layer
+                    .service
+                    .attach(&layer.service_aname, &ns_dir.uname, ns_dir.n_uname)
+                    .await?;
+                return Ok(Some((fid, true)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn rename_union_entry(
+        &self,
+        old_name: &str,
+        new_dir: &dyn Fid,
+        new_name: &str,
+    ) -> Result<()> {
+        if let Some(d) = self.delegated_fid().await {
+            if let Some(other) = new_dir.as_any().downcast_ref::<Self>()
+                && let Some(other_d) = other.delegated_fid().await
+            {
+                return d.rename_at(old_name, other_d.as_ref(), new_name).await;
+            }
+            return d.rename_at(old_name, new_dir, new_name).await;
+        }
+
+        let src_path = self.state.lock().await.path.clone();
+        for layer in self.ns.layers_at(&src_path).await {
+            let src_fid = layer
+                .service
+                .attach(&layer.service_aname, &self.uname, self.n_uname)
+                .await?;
+            let probe = src_fid.walk(&[old_name.to_owned()]).await;
+            let found = if let Ok((_, Some(target))) = probe {
+                let _ = target.clunk().await;
+                true
+            } else {
+                false
+            };
+            if !found {
+                let _ = src_fid.clunk().await;
+                continue;
+            }
+
+            let res = if let Some(dst_root) = new_dir.as_any().downcast_ref::<Self>() {
+                match Self::resolve_layer_for_service(
+                    dst_root,
+                    &layer.service,
+                    &layer.service_aname,
+                )
+                .await
+                {
+                    Ok(Some((dst_fid, attached_here))) => {
+                        let out = src_fid
+                            .rename_at(old_name, dst_fid.as_ref(), new_name)
+                            .await;
+                        if attached_here {
+                            let _ = dst_fid.clunk().await;
+                        }
+                        out
+                    }
+                    Ok(None) => Err(Error::cross_dev()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                src_fid.rename_at(old_name, new_dir, new_name).await
+            };
+            let _ = src_fid.clunk().await;
+            return res;
+        }
+
+        Err(Error::not_found(format!("missing {old_name}")))
+    }
 }
 
 #[async_trait]
@@ -698,6 +782,10 @@ impl Fid for RootDirFid {
         Err(Error::read_only("cannot unlink in namespace root"))
     }
 
+    async fn rename_at(&self, old_name: &str, new_dir: &dyn Fid, new_name: &str) -> Result<()> {
+        self.rename_union_entry(old_name, new_dir, new_name).await
+    }
+
     async fn fsync(&self) -> Result<()> {
         if let Some(d) = self.delegated_fid().await {
             return d.fsync().await;
@@ -719,6 +807,38 @@ struct MountedSubtreeFid {
     mount_path: String,
     depth: usize,
     inner: Arc<dyn Fid>,
+}
+
+impl MountedSubtreeFid {
+    async fn rename_to_root_dir(
+        &self,
+        old_name: &str,
+        dst_root: &RootDirFid,
+        new_name: &str,
+    ) -> Result<()> {
+        if let Some(d) = dst_root.delegated_fid().await {
+            return self.inner.rename_at(old_name, d.as_ref(), new_name).await;
+        }
+        let dst_path = dst_root.state.lock().await.path.clone();
+        for layer in dst_root.ns.layers_at(&dst_path).await {
+            let cand_fid = layer
+                .service
+                .attach(&layer.service_aname, &dst_root.uname, dst_root.n_uname)
+                .await?;
+            let res = self
+                .inner
+                .rename_at(old_name, cand_fid.as_ref(), new_name)
+                .await;
+            let _ = cand_fid.clunk().await;
+            if let Err(ref e) = res
+                && e.errno == Errno::Exdev
+            {
+                continue;
+            }
+            return res;
+        }
+        Err(Error::cross_dev())
+    }
 }
 
 #[async_trait]
@@ -889,6 +1009,9 @@ impl Fid for MountedSubtreeFid {
     }
 
     async fn rename_at(&self, old_name: &str, new_dir: &dyn Fid, new_name: &str) -> Result<()> {
+        if let Some(dst_root) = new_dir.as_any().downcast_ref::<RootDirFid>() {
+            return self.rename_to_root_dir(old_name, dst_root, new_name).await;
+        }
         let target_inner = new_dir
             .as_any()
             .downcast_ref::<Self>()

@@ -227,3 +227,75 @@ async fn ramfs_symlinks_rename_and_dotfs_lifecycle() {
     );
     ctl.clunk().await.unwrap();
 }
+
+#[tokio::test]
+async fn namespace_union_rename_at() {
+    let upper = RamFs::new("upper");
+    let lower = RamFs::new("lower");
+    write_seed(&upper, "u.txt", 0o644, b"upper-file")
+        .await
+        .unwrap();
+    write_seed(&lower, "l.txt", 0o644, b"lower-file")
+        .await
+        .unwrap();
+
+    let ns = Namespace::new("rename-ns");
+    ns.bind("/union", lower, BindOptions::replace())
+        .await
+        .unwrap();
+    ns.bind("/union", upper, BindOptions::before().with_create(true))
+        .await
+        .unwrap();
+
+    let root = ns.attach("", "u", None).await.unwrap();
+    let union_dir = walk_path(root.as_ref(), &["union"]).await.unwrap();
+    union_dir.mkdir("sub", 0o755).await.unwrap();
+    let sub_dir = walk_path(root.as_ref(), &["union", "sub"]).await.unwrap();
+
+    // Intra-union rename in upper layer, union -> subdir, then subdir -> union
+    union_dir
+        .rename_at("u.txt", union_dir.as_ref(), "u2.txt")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_all(root.as_ref(), &["union", "u2.txt"]).await.unwrap(),
+        b"upper-file"
+    );
+    union_dir
+        .rename_at("u2.txt", sub_dir.as_ref(), "inside.txt")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_all(root.as_ref(), &["union", "sub", "inside.txt"])
+            .await
+            .unwrap(),
+        b"upper-file"
+    );
+    sub_dir
+        .rename_at("inside.txt", union_dir.as_ref(), "back.txt")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_all(root.as_ref(), &["union", "back.txt"])
+            .await
+            .unwrap(),
+        b"upper-file"
+    );
+
+    // Intra-union rename targeting entry residing only in lower layer
+    union_dir
+        .rename_at("l.txt", union_dir.as_ref(), "l2.txt")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_all(root.as_ref(), &["union", "l2.txt"]).await.unwrap(),
+        b"lower-file"
+    );
+
+    // Cross-layer rename from upper-owned file to lower-only subdir fails cleanly with Exdev
+    let err = union_dir
+        .rename_at("l2.txt", sub_dir.as_ref(), "cross.txt")
+        .await
+        .unwrap_err();
+    assert_eq!(err.errno, false9::Errno::Exdev);
+}

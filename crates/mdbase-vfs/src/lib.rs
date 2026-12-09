@@ -308,18 +308,11 @@ impl DotFsBackend for RootDotFsBackend {
             }));
         }
         if clean == "raw" {
-            let raw_root = self.store.stat_path("").await.map_err(Error::from)?;
-            return Ok(Some(IndexEntry {
-                path: "/raw".to_owned(),
-                entry_type: IndexEntryType::Dir,
-                mode: raw_root.mode & 0o7777,
-                length: 0,
-                mtime: raw_root.mtime_sec,
-                version: raw_root.version,
-                hash: None,
-                flags: raw_root.flags,
-                target: None,
-            }));
+            return Ok(self
+                .store
+                .dotfs_stat_entry("/")
+                .await
+                .map(|item| prefix_index_entry(&item, "raw")));
         }
         if let Some(sub) = clean.strip_prefix("raw/") {
             let dot = to_dotfs_path(sub);

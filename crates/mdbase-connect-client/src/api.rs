@@ -73,21 +73,26 @@ impl CollectionClient {
         let mut records = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let q = cursor.as_ref().map_or_else(
-                || query.clone(),
-                |c| match &query {
-                    Value::Map(entries) => {
-                        let mut next: Vec<(String, Value)> = entries
-                            .iter()
-                            .filter(|(k, _)| k != "cursor")
-                            .cloned()
-                            .collect();
-                        next.push(("cursor".to_owned(), Value::Text(c.clone())));
-                        Value::Map(next)
-                    }
-                    _ => Value::Map(vec![("cursor".to_owned(), Value::Text(c.clone()))]),
-                },
-            );
+            let q = if let Value::Map(entries) = &query {
+                let mut next: Vec<(String, Value)> = entries
+                    .iter()
+                    .filter(|(k, _)| k != "cursor")
+                    .cloned()
+                    .collect();
+                if !next.iter().any(|(k, _)| k == "limit") {
+                    next.push(("limit".to_owned(), Value::Int(128)));
+                }
+                if let Some(ref c) = cursor {
+                    next.push(("cursor".to_owned(), Value::Text(c.clone())));
+                }
+                Value::Map(next)
+            } else {
+                let mut next = vec![("limit".to_owned(), Value::Int(128))];
+                if let Some(ref c) = cursor {
+                    next.push(("cursor".to_owned(), Value::Text(c.clone())));
+                }
+                Value::Map(next)
+            };
             let page = self.query(q, include.clone()).await?;
             records.extend(page.records);
             match page.cursor {

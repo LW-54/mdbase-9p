@@ -318,8 +318,11 @@ impl RawFid {
             if info.is_dir { 0 } else { info.size },
         );
         stat.atime_sec = sec;
+        stat.atime_nsec = info.mtime_nsec;
         stat.mtime_sec = sec;
+        stat.mtime_nsec = info.mtime_nsec;
         stat.ctime_sec = sec;
+        stat.ctime_nsec = info.mtime_nsec;
         stat.nlink = if info.is_dir { 2 } else { 1 };
         "mdbase".clone_into(&mut stat.uname);
         "mdbase".clone_into(&mut stat.gname);
@@ -828,8 +831,11 @@ impl Fid for RawFid {
                 if item.is_dir { 0 } else { item.size },
             );
             stat.atime_sec = sec;
+            stat.atime_nsec = item.mtime_nsec;
             stat.mtime_sec = sec;
+            stat.mtime_nsec = item.mtime_nsec;
             stat.ctime_sec = sec;
+            stat.ctime_nsec = item.mtime_nsec;
             stat.nlink = if item.is_dir { 2 } else { 1 };
             "mdbase".clone_into(&mut stat.uname);
             "mdbase".clone_into(&mut stat.gname);

@@ -8,15 +8,19 @@ description = "Portable, protocol-agnostic synthetic VFS core for mdbase collect
 
 [dependencies]
 mdbase-connect-client = { path = "../mdbase-connect-client", default-features = false }
+false9 = { path = "../false9" }
+mdbn-core.workspace = true
+bytes.workspace = true
+blake3.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
-sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+false9-9p = { path = "../false9-9p" }
 tokio = { version = "1", features = ["full"] }
 
 [lints]

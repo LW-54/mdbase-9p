@@ -1,145 +1,170 @@
+//! In-memory staging table for Plan 9 `DMTMP` / atomic temporary files.
+
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::RwLock;
+use bytes::Bytes;
+use false9::{Qid, Stat, qid_path};
 
-use crate::qid::{Qid, qid_tmp};
+use crate::error::{VfsError, VfsResult};
 
 #[derive(Debug, Clone)]
-pub struct StagedFile {
-    pub path: String,
-    pub qid: Qid,
-    pub data: Vec<u8>,
+struct StagedEntry {
+    path: String,
+    qid: Qid,
+    perm: u32,
+    mtime_sec: u64,
+    data: Vec<u8>,
 }
 
-/// Session-scoped in-memory staging store for editor swap/temp/atomic-save files (`QTTMP`).
-#[derive(Default)]
-pub struct StagingStore {
-    files: RwLock<BTreeMap<String, StagedFile>>,
+/// Thread-safe synchronous staging table for temporary files created before
+/// atomic rename into `/raw`.
+#[derive(Debug)]
+pub struct StagingTable {
+    namespace: &'static str,
+    next_vers: Mutex<u32>,
+    entries: Mutex<BTreeMap<String, StagedEntry>>,
 }
 
-impl StagingStore {
+impl StagingTable {
+    /// Create a new staging table scoped to `namespace`.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new(namespace: &'static str) -> Self {
+        Self {
+            namespace,
+            next_vers: Mutex::new(1),
+            entries: Mutex::new(BTreeMap::new()),
+        }
     }
 
-    /// Detect editor swap, backup, and atomic-save temporary filenames.
+    fn alloc_qid(&self, path: &str) -> Qid {
+        let cur = {
+            let mut vers = self
+                .next_vers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let val = *vers;
+            *vers = val.wrapping_add(1);
+            val
+        };
+        Qid::tmp(qid_path(self.namespace, &format!("tmp:{path}")), cur)
+    }
+
+    /// Create an empty staged temporary file at `path`.
+    ///
+    /// # Errors
+    /// Returns [`VfsError::AlreadyExists`] if `path` is already staged.
+    pub fn create(&self, path: &str, perm: u32) -> VfsResult<Qid> {
+        let qid = self.alloc_qid(path);
+        let mtime_sec = now_epoch_sec();
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.contains_key(path) {
+            drop(map);
+            return Err(VfsError::AlreadyExists(path.to_owned()));
+        }
+        map.insert(
+            path.to_owned(),
+            StagedEntry {
+                path: path.to_owned(),
+                qid,
+                perm: perm & 0o777,
+                mtime_sec,
+                data: Vec::new(),
+            },
+        );
+        drop(map);
+        Ok(qid)
+    }
+
+    /// Return `true` if `path` currently lives in the staging table.
     #[must_use]
-    pub fn is_temp_name(name: &str) -> bool {
-        if name == "4913" {
-            return true;
-        }
-        if name.starts_with(".#")
-            || name.starts_with(".~")
-            || name.starts_with(".goutputstream-")
-            || (name.len() > 2 && name.starts_with('#') && name.ends_with('#'))
-            || name.ends_with('~')
-            || has_ascii_ext(
-                name,
-                &["swp", "swo", "swx", "tmp", "bak", "bkp", "part", "kate-swp"],
-            )
-        {
-            return true;
-        }
-        // Hidden single-dot temp files like `.note.md.tmp` or `.vim_atomic_123`
-        if name.starts_with('.') && (name.contains(".sw") || name.contains(".tmp")) {
-            return true;
-        }
-        false
+    pub fn contains(&self, path: &str) -> bool {
+        let map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.contains_key(path)
     }
 
-    pub async fn create(&self, path: &str, truncate: bool) -> StagedFile {
-        let mut guard = self.files.write().await;
-        if !truncate && let Some(existing) = guard.get(path) {
-            return existing.clone();
-        }
-        let file = StagedFile {
-            path: path.to_owned(),
-            qid: qid_tmp("staging", path),
-            data: Vec::new(),
+    /// Read staged bytes for `path` if present.
+    #[must_use]
+    pub fn read_all(&self, path: &str) -> Option<(Bytes, Qid)> {
+        let map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(path)
+            .map(|e| (Bytes::copy_from_slice(&e.data), e.qid))
+    }
+
+    /// Build a [`Stat`] for a staged entry if present.
+    #[must_use]
+    pub fn stat(&self, path: &str) -> Option<Stat> {
+        let entry = {
+            let map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            map.get(path)?.clone()
         };
-        guard.insert(path.to_owned(), file.clone());
-        file
+        Some(build_stat(&entry))
     }
 
-    pub async fn get(&self, path: &str) -> Option<StagedFile> {
-        self.files.read().await.get(path).cloned()
-    }
-
-    pub async fn contains(&self, path: &str) -> bool {
-        self.files.read().await.contains_key(path)
-    }
-
-    pub async fn write(&self, path: &str, offset: u64, data: &[u8]) -> Option<usize> {
-        let off = usize::try_from(offset).ok()?;
-        let end = off.checked_add(data.len())?;
-        let mut guard = self.files.write().await;
-        let entry = guard.get_mut(path)?;
-        if end > entry.data.len() {
-            entry.data.resize(end, 0);
-        }
-        let slice = entry.data.get_mut(off..end)?;
-        slice.copy_from_slice(data);
-        drop(guard);
-        Some(data.len())
-    }
-
-    pub async fn set_len(&self, path: &str, new_size: u64) -> Option<()> {
-        let size = usize::try_from(new_size).ok()?;
-        let mut guard = self.files.write().await;
-        let entry = guard.get_mut(path)?;
-        entry.data.resize(size, 0);
-        drop(guard);
-        Some(())
-    }
-
-    pub async fn take(&self, path: &str) -> Option<StagedFile> {
-        self.files.write().await.remove(path)
-    }
-
-    pub async fn remove(&self, path: &str) -> bool {
-        self.files.write().await.remove(path).is_some()
-    }
-
-    pub async fn rename(&self, from: &str, to: &str) -> bool {
-        let mut guard = self.files.write().await;
-        let Some(mut item) = guard.remove(from) else {
-            return false;
+    /// Replace full staged content bytes for `path`.
+    ///
+    /// # Errors
+    /// Returns [`VfsError::NotFound`] if `path` is not staged.
+    pub fn replace_bytes(&self, path: &str, data: Vec<u8>) -> VfsResult<()> {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = map.get_mut(path) else {
+            drop(map);
+            return Err(VfsError::NotFound(path.to_owned()));
         };
-        to.clone_into(&mut item.path);
-        item.qid = qid_tmp("staging", to);
-        guard.insert(to.to_owned(), item);
-        true
+        entry.data = data;
+        entry.mtime_sec = now_epoch_sec();
+        drop(map);
+        Ok(())
     }
 
-    pub async fn list_dir(&self, dir: &str) -> Vec<StagedFile> {
-        let guard = self.files.read().await;
-        let prefix = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("{dir}/")
+    /// Remove and return staged bytes for atomic promotion into `CollectionStore`.
+    #[must_use]
+    pub fn take(&self, path: &str) -> Option<Bytes> {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.remove(path).map(|e| Bytes::from(e.data))
+    }
+
+    /// Discard a staged entry without promoting it.
+    pub fn remove(&self, path: &str) -> bool {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.remove(path).is_some()
+    }
+
+    /// List staged files whose immediate parent matches `dir_path`.
+    #[must_use]
+    pub fn list_dir(&self, dir_path: &str) -> Vec<Stat> {
+        let snapshot: Vec<StagedEntry> = {
+            let map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            map.iter()
+                .filter(|(path, _)| path.rsplit_once('/').map_or("", |(p, _)| p) == dir_path)
+                .map(|(_, entry)| entry.clone())
+                .collect()
         };
-        guard
-            .range(prefix.clone()..)
-            .take_while(|(k, _)| k.starts_with(&prefix))
-            .filter_map(|(k, v)| {
-                let rest = k.strip_prefix(&prefix)?;
-                if !rest.is_empty() && !rest.contains('/') {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
+        snapshot.iter().map(build_stat).collect()
     }
 }
 
-fn has_ascii_ext(name: &str, exts: &[&str]) -> bool {
-    std::path::Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            exts.iter()
-                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-        })
+fn build_stat(entry: &StagedEntry) -> Stat {
+    let name = entry
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&entry.path)
+        .to_owned();
+    let size = u64::try_from(entry.data.len()).unwrap_or(u64::MAX);
+    let mut stat = Stat::new(name, entry.qid, entry.perm, size);
+    stat.atime_sec = entry.mtime_sec;
+    stat.mtime_sec = entry.mtime_sec;
+    stat.ctime_sec = entry.mtime_sec;
+    "mdbase".clone_into(&mut stat.uname);
+    "mdbase".clone_into(&mut stat.gname);
+    "mdbase".clone_into(&mut stat.muid);
+    stat
+}
+
+fn now_epoch_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }

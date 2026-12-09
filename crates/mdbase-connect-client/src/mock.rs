@@ -224,7 +224,7 @@ impl MockReplica {
                 ),
             },
         );
-        let note_type = "---\nkind: mdbase.type\nname: note\nmatch:\n  path_glob: \"notes/**/*.md\"\n---\n# Note\n";
+        let note_type = "---\nkind: mdbase.type\nname: note\nmatch:\n  path_glob: \"notes/**/*.md\"\nschema:\n  dialect: json-schema-2020-12\n  value:\n    type: object\n---\n# Note\n";
         s.resources.insert(
             "_types/note.md".to_owned(),
             MockResource {

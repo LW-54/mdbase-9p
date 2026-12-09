@@ -3,8 +3,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
-use mdbase_9p_rs9p::{serve_tcp, serve_unix};
+use clap::{Args, Parser, Subcommand};
+use false9::{RamFs, Service};
+use false9_9p::{serve_stdio, serve_tcp, serve_unix, serve_ws};
 use mdbase_connect_client::auth::file_store::FileGrantStore;
 use mdbase_connect_client::auth::oauth::{
     ConnectAuthClient, await_loopback_callback, parse_callback_url,
@@ -26,11 +27,59 @@ type CliResult<T> = std::result::Result<T, String>;
 #[command(
     name = "mdbase-9p",
     version,
-    about = "9P2000.L virtual filesystem client for mdbase-connect collections"
+    about = "9P2000 + 9P2000.L + 9p-dotfs filesystem server for mdbase-connect collections"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Args)]
+struct ServeTransportArgs {
+    /// Unix domain socket path to listen on (default when `--tcp`, `--ws`, and `--stdio` are omitted).
+    #[arg(long, conflicts_with_all = ["tcp", "ws", "stdio"])]
+    unix: Option<PathBuf>,
+
+    /// TCP address to listen on (e.g. `127.0.0.1:5640`).
+    #[arg(long, conflicts_with_all = ["unix", "ws", "stdio"])]
+    tcp: Option<String>,
+
+    /// WebSocket address to listen on for binary 9P clients (e.g. Wanix `p9kit`).
+    #[arg(long, conflicts_with_all = ["unix", "tcp", "stdio"])]
+    ws: Option<String>,
+
+    /// Serve 9P over stdin/stdout (logs strictly on stderr).
+    #[arg(long, conflicts_with_all = ["unix", "tcp", "ws"])]
+    stdio: bool,
+}
+
+#[derive(Debug, Args)]
+struct ServeSourceArgs {
+    /// Collection ID, name, or alias (optional when exactly one grant is stored).
+    collection: Option<String>,
+
+    /// Require connecting via local `mdbn-daemon` IPC instead of Connect relay.
+    #[arg(long, conflicts_with = "remote_only")]
+    local_only: bool,
+
+    /// Require connecting via remote Connect relay/hosted route instead of local daemon IPC.
+    #[arg(long, conflicts_with = "local_only")]
+    remote_only: bool,
+
+    /// Periodic live-sync poll/keepalive interval in seconds (`0` disables polling).
+    #[arg(long, default_value_t = 5)]
+    poll_interval: u64,
+}
+
+#[derive(Debug, Args)]
+struct ServeModeArgs {
+    /// Serve an in-memory demo collection without Connect or stored credentials.
+    #[arg(long, conflicts_with_all = ["collection", "local_only", "remote_only", "ramfs"])]
+    mock: bool,
+
+    /// Serve a standalone in-memory `false9::RamFs` filesystem with `9p-dotfs`.
+    #[arg(long, conflicts_with_all = ["collection", "local_only", "remote_only", "mock"])]
+    ramfs: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -84,41 +133,27 @@ enum Commands {
         target: String,
     },
 
-    /// Serve a collection as a 9P2000.L filesystem over Unix socket or TCP.
+    /// Serve a collection (or standalone `RamFs`) over Unix socket, TCP, WebSocket, or stdio.
     Serve {
-        /// Collection ID, name, or alias (optional when exactly one grant is stored).
-        collection: Option<String>,
+        #[command(flatten)]
+        source: ServeSourceArgs,
 
-        /// Unix domain socket path to listen on (default when `--tcp` is omitted).
-        #[arg(long, conflicts_with = "tcp")]
-        unix: Option<PathBuf>,
+        #[command(flatten)]
+        mode: ServeModeArgs,
 
-        /// TCP address to listen on (e.g. `127.0.0.1:5640`).
-        #[arg(long, conflicts_with = "unix")]
-        tcp: Option<String>,
-
-        /// Require connecting via local `mdbn-daemon` IPC instead of Connect relay.
-        #[arg(long, conflicts_with = "remote_only")]
-        local_only: bool,
-
-        /// Require connecting via remote Connect relay/hosted route instead of local daemon IPC.
-        #[arg(long, conflicts_with = "local_only")]
-        remote_only: bool,
-
-        /// Serve an in-memory demo collection without Connect or stored credentials.
-        #[arg(long, conflicts_with_all = ["collection", "local_only", "remote_only"])]
-        mock: bool,
-
-        /// Periodic live-sync poll/keepalive interval in seconds (`0` disables polling).
-        #[arg(long, default_value_t = 5)]
-        poll_interval: u64,
+        #[command(flatten)]
+        transport: ServeTransportArgs,
     },
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
     let cli = Cli::parse();
+    let is_stdio = matches!(
+        &cli.command,
+        Commands::Serve { transport, .. } if transport.stdio
+    );
+    init_tracing(if is_stdio { "warn" } else { "info" });
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -128,9 +163,9 @@ async fn main() -> ExitCode {
     }
 }
 
-fn init_tracing() {
+fn init_tracing(default_level: &str) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -155,25 +190,10 @@ async fn run(cli: Cli) -> CliResult<()> {
         Commands::Collections => cmd_collections().await,
         Commands::Disconnect { target } => cmd_disconnect(target).await,
         Commands::Serve {
-            collection,
-            unix,
-            tcp,
-            local_only,
-            remote_only,
-            mock,
-            poll_interval,
-        } => {
-            cmd_serve(
-                collection,
-                unix,
-                tcp,
-                local_only,
-                remote_only,
-                mock,
-                poll_interval,
-            )
-            .await
-        }
+            source,
+            mode,
+            transport,
+        } => cmd_serve(source, mode, transport).await,
     }
 }
 
@@ -430,15 +450,17 @@ async fn cmd_disconnect(target: String) -> CliResult<()> {
 }
 
 async fn cmd_serve(
-    collection: Option<String>,
-    unix: Option<PathBuf>,
-    tcp: Option<String>,
-    local_only: bool,
-    remote_only: bool,
-    mock: bool,
-    poll_interval_secs: u64,
+    source: ServeSourceArgs,
+    mode: ServeModeArgs,
+    transport_args: ServeTransportArgs,
 ) -> CliResult<()> {
-    let client = if mock {
+    if mode.ramfs {
+        let ram: Arc<dyn Service> = RamFs::new("ramfs");
+        tracing::info!("serving standalone in-memory RamFs (9p-dotfs)");
+        return serve_transport(transport_args, ram, "ramfs").await;
+    }
+
+    let client = if mode.mock {
         tracing::info!("connecting to built-in MockReplica demo collection");
         MockReplica::demo()
             .connect()
@@ -446,39 +468,40 @@ async fn cmd_serve(
             .map_err(|e| e.to_string())?
     } else {
         let store = Arc::new(FileGrantStore::open_default().map_err(|e| e.to_string())?);
-        let grant = resolve_grant(store.as_ref(), collection.as_deref()).await?;
-        let mode = if local_only {
+        let grant = resolve_grant(store.as_ref(), source.collection.as_deref()).await?;
+        let connect_mode = if source.local_only {
             ConnectMode::LocalOnly
-        } else if remote_only {
+        } else if source.remote_only {
             ConnectMode::RemoteOnly
         } else {
             ConnectMode::Auto
         };
-        tracing::info!(grant_key = %grant.key(), ?mode, "connecting to collection");
-        connect_stored_grant_reconnectable(store, grant, mode, ClientInfo::default())
+        tracing::info!(grant_key = %grant.key(), ?connect_mode, "connecting to collection");
+        connect_stored_grant_reconnectable(store, grant, connect_mode, ClientInfo::default())
             .await
             .map_err(|e| e.to_string())?
     };
 
-    let poll_interval = (poll_interval_secs > 0).then(|| Duration::from_secs(poll_interval_secs));
-    let vfs = MdbaseVfs::new_with_poll_interval(client.clone(), poll_interval)
+    let vfs = MdbaseVfs::connect_and_hydrate(client.clone())
         .await
         .map_err(|e| e.to_string())?;
+    let _live_sync = (source.poll_interval > 0)
+        .then(|| vfs.spawn_live_sync(Duration::from_secs(source.poll_interval)));
 
     let hello = client.current_hello().await;
-    let transport = client.transport_label().await;
-    let counts = vfs.cache().counts().await;
+    let transport_label = client.transport_label().await;
+    let status = vfs.store().status().await;
     let caps = &hello.grant.capabilities;
     tracing::info!(
-        transport = %transport,
+        transport = %transport_label,
         collection_id = %hello.collection.to_uuid_string(),
         runtime = %hello.runtime_version,
         sync_mode = ?hello.status.mode,
         sync_connection = ?hello.status.connection,
-        records = counts.records,
-        files = counts.files,
-        resources = counts.resources,
-        poll_interval_secs,
+        records = status.record_count,
+        files = status.file_count,
+        resources = status.resource_count,
+        poll_interval_secs = source.poll_interval,
         capabilities = ?caps,
         "collection synced and ready"
     );
@@ -489,41 +512,78 @@ async fn cmd_serve(
         );
     }
 
-    if let Some(addr) = tcp {
+    serve_transport(transport_args, vfs.service(), &transport_label).await
+}
+
+async fn serve_transport(
+    args: ServeTransportArgs,
+    service: Arc<dyn Service>,
+    transport_label: &str,
+) -> CliResult<()> {
+    if args.stdio {
+        tracing::info!(transport = %transport_label, "serving 9P over stdio");
+        tokio::select! {
+            res = serve_stdio(service) => {
+                res.map_err(|e| format!("9P stdio server error: {e}"))?;
+            }
+            () = shutdown_signal() => {
+                tracing::info!("received shutdown signal, stopping 9P stdio server");
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(ws_addr) = args.ws {
+        println!(
+            "Serving false9 binary 9P WebSocket on ws://{ws_addr} (source: {transport_label})"
+        );
+        tokio::select! {
+            res = serve_ws(&ws_addr, service) => {
+                res.map_err(|e| format!("9P WebSocket server error: {e}"))?;
+            }
+            () = shutdown_signal() => {
+                tracing::info!("received shutdown signal, stopping 9P WebSocket server");
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(addr) = args.tcp {
         let (host, port) = split_host_port(&addr);
-        println!("Serving mdbase 9P2000.L on tcp://{addr} (transport: {transport})");
+        println!("Serving false9 9P on tcp://{addr} (source: {transport_label})");
         println!(
             "Linux mount command:\n  sudo mount -t 9p -o version=9p2000.L,trans=tcp,port={port},cache=none {host} /mnt/mdbase"
         );
 
         tokio::select! {
-            res = serve_tcp(vfs, &addr) => {
+            res = serve_tcp(&addr, service) => {
                 res.map_err(|e| format!("9P TCP server error: {e}"))?;
             }
             () = shutdown_signal() => {
                 tracing::info!("received shutdown signal, stopping 9P TCP server");
             }
         }
-    } else {
-        let sock_path = unix.unwrap_or_else(default_unix_socket_path);
-        println!(
-            "Serving mdbase 9P2000.L on unix://{} (transport: {transport})",
-            sock_path.display()
-        );
-        println!(
-            "Linux mount command:\n  sudo mount -t 9p -o version=9p2000.L,trans=unix,cache=none {} /mnt/mdbase",
-            sock_path.display()
-        );
+        return Ok(());
+    }
 
-        tokio::select! {
-            res = serve_unix(vfs, &sock_path) => {
-                cleanup_unix_socket(&sock_path);
-                res.map_err(|e| format!("9P Unix server error: {e}"))?;
-            }
-            () = shutdown_signal() => {
-                tracing::info!("received shutdown signal, stopping 9P Unix server");
-                cleanup_unix_socket(&sock_path);
-            }
+    let sock_path = args.unix.unwrap_or_else(default_unix_socket_path);
+    println!(
+        "Serving false9 9P on unix://{} (source: {transport_label})",
+        sock_path.display()
+    );
+    println!(
+        "Linux mount command:\n  sudo mount -t 9p -o version=9p2000.L,trans=unix,cache=none {} /mnt/mdbase",
+        sock_path.display()
+    );
+
+    tokio::select! {
+        res = serve_unix(&sock_path, service) => {
+            cleanup_unix_socket(&sock_path);
+            res.map_err(|e| format!("9P Unix server error: {e}"))?;
+        }
+        () = shutdown_signal() => {
+            tracing::info!("received shutdown signal, stopping 9P Unix server");
+            cleanup_unix_socket(&sock_path);
         }
     }
 

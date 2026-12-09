@@ -9,7 +9,8 @@ description = "9P file server client for mdbase-connect collections"
 [dependencies]
 mdbase-connect-client = { path = "../mdbase-connect-client" }
 mdbase-vfs = { path = "../mdbase-vfs" }
-mdbase-9p-rs9p = { path = "../mdbase-9p-rs9p" }
+false9 = { path = "../false9" }
+false9-9p = { path = "../false9-9p" }
 clap.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true

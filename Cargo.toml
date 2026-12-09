@@ -2,8 +2,9 @@
 resolver = "3"
 members = [
     "crates/mdbase-connect-client",
+    "crates/false9",
+    "crates/false9-9p",
     "crates/mdbase-vfs",
-    "crates/mdbase-9p-rs9p",
     "crates/mdbase-9p",
 ]
 
@@ -14,10 +15,12 @@ license = "MIT"
 repository = "https://github.com/LW-54/mdbase-9p"
 
 [workspace.dependencies]
+mdbn-core = { git = "https://github.com/mdbase-dev/mdbase-connect", rev = "0f6aa5ed76f362a972f5c214f1a5cc831a3338c4" }
 mdbn-wire = { git = "https://github.com/mdbase-dev/mdbase-connect", rev = "0f6aa5ed76f362a972f5c214f1a5cc831a3338c4" }
 mdbn-noise = { git = "https://github.com/mdbase-dev/mdbase-connect", rev = "0f6aa5ed76f362a972f5c214f1a5cc831a3338c4" }
-rs9p = "0.13"
 
+bytes = "1"
+blake3 = { version = "1", default-features = false }
 tokio = { version = "1", features = ["sync", "time", "macros"] }
 async-trait = "0.1"
 futures-util = "0.3"
@@ -38,7 +41,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 clap = { version = "4", features = ["derive"] }
-nix = { version = "0.30", features = ["fs", "user"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }

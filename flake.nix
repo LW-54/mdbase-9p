@@ -171,13 +171,13 @@
                   echo ""
                   echo "Mounted $mnt (pid $srv_pid, log $log)"
                   echo "Status:"
-                  jq . "$mnt/ctl/status" || cat "$mnt/ctl/status"
+                  jq . "$mnt/.mdbase/status" || cat "$mnt/.mdbase/status"
                   echo ""
                   echo "Next:"
                   echo "  yazi $mnt/raw       # browse & edit collection files"
-                  echo "  mdbase-events       # stream live /ctl/events NDJSON changes"
+                  echo "  mdbase-events       # stream live /.fs/events changes"
                   echo "  mdbase-logs         # tail live sync logs"
-                  echo "  mdbase-status       # inspect /ctl/status and /ctl/errors"
+                  echo "  mdbase-status       # inspect /.mdbase/status, errors, rejected, holds"
                   echo "  mdbase-umount       # unmount and stop mdbase-9p"
                 '';
               };
@@ -223,23 +223,28 @@
                 text = ''
                   set -euo pipefail
                   mnt="''${1:-/tmp/mdbase-mnt}"
-                  if [ ! -f "$mnt/ctl/status" ]; then
-                    echo "Not mounted at $mnt (missing $mnt/ctl/status). Run: mdbase-mount [collection]" >&2
+                  if [ ! -f "$mnt/.mdbase/status" ]; then
+                    echo "Not mounted at $mnt (missing $mnt/.mdbase/status). Run: mdbase-mount [collection]" >&2
                     exit 1
                   fi
-                  echo "=== $mnt/ctl/status ==="
-                  jq . "$mnt/ctl/status" || cat "$mnt/ctl/status"
+                  echo "=== $mnt/.mdbase/status ==="
+                  jq . "$mnt/.mdbase/status" || cat "$mnt/.mdbase/status"
                   echo ""
-                  echo "=== $mnt/ctl/errors ==="
-                  if [ -s "$mnt/ctl/errors" ]; then
-                    cat "$mnt/ctl/errors"
+                  echo "=== $mnt/.mdbase/errors ==="
+                  if [ -s "$mnt/.mdbase/errors" ]; then
+                    cat "$mnt/.mdbase/errors"
                   else
                     echo "(no errors)"
                   fi
-                  if [ -d "$mnt/ctl/rejected" ] && [ -n "$(ls -A "$mnt/ctl/rejected" 2>/dev/null)" ]; then
+                  if [ -d "$mnt/.mdbase/rejected" ] && [ -n "$(ls -A "$mnt/.mdbase/rejected" 2>/dev/null)" ]; then
                     echo ""
-                    echo "=== $mnt/ctl/rejected ==="
-                    ls -la "$mnt/ctl/rejected"
+                    echo "=== $mnt/.mdbase/rejected ==="
+                    ls -la "$mnt/.mdbase/rejected"
+                  fi
+                  if [ -d "$mnt/.mdbase/holds" ] && [ -n "$(ls -A "$mnt/.mdbase/holds" 2>/dev/null)" ]; then
+                    echo ""
+                    echo "=== $mnt/.mdbase/holds ==="
+                    ls -la "$mnt/.mdbase/holds"
                   fi
                 '';
               };
@@ -265,11 +270,11 @@
                 text = ''
                   set -euo pipefail
                   mnt="''${1:-/tmp/mdbase-mnt}"
-                  if [ ! -e "$mnt/ctl/events" ]; then
-                    echo "Not mounted at $mnt (missing $mnt/ctl/events). Run: mdbase-mount [collection]" >&2
+                  if [ ! -e "$mnt/.fs/events" ]; then
+                    echo "Not mounted at $mnt (missing $mnt/.fs/events). Run: mdbase-mount [collection]" >&2
                     exit 1
                   fi
-                  exec cat "$mnt/ctl/events"
+                  exec cat "$mnt/.fs/events"
                 '';
               };
             in
@@ -296,8 +301,8 @@ Quick start:
   mdbase-9p collections                 # list connected collections
   mdbase-mount [alias|--mock] [dir]     # serve + mount 9P (default dir: /tmp/mdbase-mnt)
   yazi /tmp/mdbase-mnt/raw              # browse, edit, rename, create, delete notes
-  mdbase-events                         # stream live /ctl/events NDJSON changes
-  mdbase-status                         # inspect /ctl/status, /ctl/errors, /ctl/rejected
+  mdbase-events                         # stream live /.fs/events 9p-dotfs changes
+  mdbase-status                         # inspect /.mdbase/status, errors, rejected, holds
   mdbase-logs                           # watch live sync logs
   mdbase-umount                         # unmount and stop mdbase-9p
 EOF

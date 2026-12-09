@@ -1,80 +1,112 @@
 # `mdbase-9p` Architecture
 
-`mdbase-9p` is a standalone, modular Rust workspace that turns any `mdbase-connect` collection (local daemon, remote Connect relay, hosted cloud copy, or self-hosted direct endpoint) into a live 9P synthetic filesystem.
+`mdbase-9p` is a standalone, modular Rust workspace (`Edition 2024`, `#![forbid(unsafe_code)]`) that exposes any [`mdbase-connect`](https://github.com/mdbase-dev/mdbase-connect) collection as a dual **`9P2000` + `9P2000.L` + `9p-dotfs`** synthetic filesystem built on **`false9` (`⊥9`)**.
 
-It is intentionally designed around four decoupled crates so that:
-- the `mdbase-connect` Rust client can graduate cleanly into an independent Rust SDK repository;
-- the synthetic VFS core stays portable across protocols (`9P2000.L`, `9P2000`, FUSE, FileProvider, WASM) and operating systems (Linux, macOS, Windows, iOS, web);
-- new virtual namespaces (`/records`, `/where`, `/by`, `/views`, `/lens`, `/q`) can be added progressively without changing the transport, cache, or 9P wire layers.
+Its five crates preserve strict, acyclic dependency boundaries so the reusable pieces can graduate cleanly into independent repositories:
+1. **`crates/false9` & `crates/false9-9p`** — zero-`mdbase`, zero-`rs9p`, zero-OS-syscall synthetic filesystem framework and dual 9P wire engine;
+2. **`crates/mdbase-connect-client`** — standalone pure-Rust SDK for `mdbase-connect` (`--no-default-features` stays zero-I/O);
+3. **`crates/mdbase-vfs` & `crates/mdbase-9p`** — domain-specific `mdbase` VFS and thin CLI.
 
 ---
 
 ## Crate Dependency Graph
 
 ```text
-                ┌─────────────────────┐
-                │     mdbase-9p       │  CLI binary (connect, pair-direct, serve, ...)
-                └──────────┬──────────┘
+                ┌──────────────────────┐
+                │      mdbase-9p       │  CLI (connect, pair-direct, serve, ...)
+                └──────────┬───────────┘
                            │
-                ┌──────────▼──────────┐
-                │   mdbase-9p-rs9p    │  Thin 9P2000.L adapter (rs9p, POSIX errnos)
-                └──────────┬──────────┘
-                           │  (swappable for ninep / FileProvider / FUSE / WASM)
-                ┌──────────▼──────────┐
-                │     mdbase-vfs      │  Portable async VFS core (/raw, /ctl, QTTMP)
-                └──────────┬──────────┘
-                           │
-                ┌──────────▼──────────┐
-                │mdbase-connect-client│  Standalone Rust SDK for mdbase-connect
-                └──────────┬──────────┘
-                           │
-             mdbn-wire + mdbn-noise (MIT, zero-I/O)
+         ┌─────────────────┴─────────────────┐
+         ▼                                   ▼
+┌─────────────────────┐             ┌─────────────────────┐
+│     false9-9p       │             │     mdbase-vfs      │  /raw, /.fs, /.mdbase,
+│ Dual 9P2000/9P2000L │             │ CollectionStore +   │  DMTMP, Slice 2 host
+│ Unix/TCP/WS/Stdio   │             │ mdbn-core MemState  │
+└──────────┬──────────┘             └──────────┬──────────┘
+           │                                   │
+           ▼                                   ▼
+┌─────────────────────┐             ┌─────────────────────┐
+│       false9        │             │mdbase-connect-client│  Standalone Rust SDK
+│ Service/Fid, Union  │             │ (zero-I/O core +    │  (Noise_IK + mdb-cbor)
+│ Namespace, 9p-dotfs,│             │  IPC/WS/OAuth/Mock) │
+│ Sparse RamFs        │             └──────────┬──────────┘
+└─────────────────────┘                        │
+                                      mdbn-core / wire / noise
 ```
 
 ---
 
-## 1. `crates/mdbase-connect-client` (Portable Rust SDK)
+## 1. `crates/false9` (Portable Synthetic-FS Core)
 
-A self-contained client library for the `mdbase-connect` replica protocol (`replica-client-api.md`, `mdb-cbor/1`, and `Noise_IK_25519_ChaChaPoly_SHA256`).
+Pure async Rust VFS core with **zero** `mdbase`, **zero** `rs9p`, **zero** `nix`/`libc`, and **zero** `std::fs` dependencies:
 
-- **Zero-I/O core (`--no-default-features`)**: Depends only on `mdbn-wire`, `mdbn-noise`, `tokio` (runtime/sync/time/macros), `sha2`, `p256`, `x25519-dalek`, `base64`, `uuid`, and `serde`. No `std::fs`, no OS sockets, no HTTP client — directly portable to `wasm32` or iOS/Android FFI.
-- **Core abstractions**:
-  - `MessageCarrier`: async frame-oriented channel for Noise IK handshakes and encrypted transport streams.
-  - `FrameChannel`: unified `(mpsc::Sender<ClientFrame>, mpsc::Receiver<ClientFrame>)` returned identically by Noise sessions, direct sessions, and `MockReplica`.
-  - `CollectionClient`: multiplexed RPC actor handling request IDs, `cancel` on timeout/drop, push fan-out (`broadcast::Sender<ClientPush>`), race-free `file-chunk` download stream claiming, and typed wrappers (`describe`, `get`, `query`, `query_all`, `submit`, `await_receipt`, `changes`, `list_files`, `get_file`, `read_file`, `upload_file`, `list_resources`, `get_resource`, `backlinks`, `resolve_links`, `validate`, `get_status`, `record_history`, `record_version`).
-  - `MockReplica`: full in-memory replica speaking `ClientFrame` CBOR (plus a Noise IK loopback helper) for hermetic testing.
-  - `auth::crypto`: P-256 low-S P1363 signatures, RFC 8785 canonical JSON manifest digest, UUIDv8 installation ID derivation, v5 authorization proof signing, client Noise key attestation, and authority request proof headers.
-- **Feature-gated native transports & OAuth**:
-  - `native-ipc`: local `mdbn-daemon` Unix socket IPC (`replica.sock` + strict owner/mode-checked `daemon.json` Noise key pinning).
-  - `ws-relay`: Connect WebSocket relay pipes (`pipe_auth` + Noise IK), direct hosted Worker WebSockets, and self-hosted `pair-direct` / `connect-direct` (`/_mdbase/pair`, `/_mdbase/replica`).
-  - `native-oauth`: RFC 8252 loopback OAuth + PKCE (`POST /v1/apps/register`, `/oauth/authorization_request`, `/oauth/token`, `/v1/next/collections/:id/route`, token refresh, and `0700`/`0600` `FileGrantStore`).
-
----
-
-## 2. `crates/mdbase-vfs` (Protocol-Agnostic Synthetic VFS Core)
-
-Pure async Rust VFS core with **zero** 9P (`rs9p`, `ninep`), `nix`, `libc`, or `std::fs` dependencies.
-
-- **Reactive `CollectionCache`**: Hydrates from `describe`, `query_all`, `list_all_files`, and `list_all_resources`, then subscribes to `changes { watch: true }` pushes so path/UUID/revision/size metadata stays current in RAM without round-tripping every `Twalk`/`Tgetattr` over Noise.
-- **Deterministic QIDs**: `Qid.path` is derived from `SHA-256(domain || uuid_or_path)[..8]` so inode numbers stay stable across restarts and cross-folder renames.
-- **Extensible `Namespace` trait + `MdbaseVfs` router**: Top-level directories mount independent `Namespace` implementations. Core ships with:
-  - `/raw` (`RawNamespace`): 1:1 read/write projection of collection records (`.md`), resources (`mdbase.yaml`, `_types/`, `_contracts/`), and binary files (chunked upload/download), with cross-folder `rename` (`Op::Rename` / `Op::FileMove` with `update_refs: true`) and batch directory renames.
-  - `/ctl` (`CtlNamespace`): `/ctl/status` (JSON health & sync state), `/ctl/errors` (diagnostic ring log), `/ctl/refresh` (write to trigger cache resync), and `/ctl/rejected/` (snapshot buffers of failed writes).
-- **Editor-safe POSIX invariants**:
-  - **Snapshot-on-open + buffer-on-write + commit-on-`fsync`/`clunk`**: partial `Twrite` frames never parse or mutate half-written files; mutations commit atomically with `if_revision` CAS.
-  - **`QTTMP` temp/swap staging**: editor atomic-save patterns (`*.swp`, `*~`, `4913`, `.#*`, `*.tmp`) live in an in-memory staging store; renaming a staged temp file onto a real target commits the staged buffer directly onto that target.
-  - **Zero-data-loss error recovery**: failed schema/uniqueness/conflict commits fail `fsync` loudly while preserving the rejected buffer under `/ctl/rejected/` and appending structured details to `/ctl/errors`.
+- **Plan 9 `Service` & `Fid` Capability Primitives**:
+  - `Fid` models Plan 9 channels directly (`walk`, `clone_fid`, `open`, `create`, `read`, `write`, `clunk`, `remove`, `stat`, `wstat`, `readdir`, `fsync`) plus `9P2000.L` wide operations (`mkdir`, `symlink`, `readlink`, `unlink_at`, `rename_at`) and `statfs`.
+  - Methods take `&self` with interior async locking so concurrent `Tread` streams and `Tflush` cancellations never hold table locks across `.await` points.
+- **Plan 9 Union `Namespace` Router**:
+  - Mounts arbitrary `Arc<dyn Service>` layers via `bind(path, svc, BindOptions)` supporting `BindMode::{Replace, Before, After}`, walk-only hidden mounts (`bind_hidden`, e.g., `/.fs`, `/.mdbase`), and named attach roots (`bind_aname`, e.g., `aname="raw"`).
+  - Handles transparent `..` traversal back out across sub-mount boundaries (`MountedSubtreeFid`) and unwrapping `rename_at` targets within the same underlying mount.
+- **Complete `9p-dotfs` Engine (`false9::dotfs`)**:
+  - Parameterized `DotFsService` + `DotFsBackend` supporting `read-only cache`, `watchable`, and `sync` profiles (`DotFsCaps`).
+  - `index`: consistent snapshots (`fsindex 1 seq <N>`), byte-order sorted unescaped paths (`%` escaping for control/whitespace/backslash/invalid bytes), `blake3` (`b3:...`) digests, and optional single-frame `accept zstd` encoding.
+  - `events`: `Tread`-blocking push stream with `Tflush` cancellation, `since <N>` replay, `path <dir>` prefix filters, `coalesce` collapsing, directory `mvdir` events, and gap-free ring-buffer overflow `reset`.
+  - `ctl`: per-fid stateful control channel (`caps`, `hello <dev>`, `stat`, `mkdir`, `rm`, `rmtree`, `mv`, `cp`, `flags`) with CAS `<base>`/`<tobase>` version checks.
+  - `stage/`: per-user isolated upload staging supporting offset resume (`stage/<user>/<name>`), `commit` with hash verification & atomic swap, `commit-hash` deduplication, and `abort`.
+- **Sparse-Page `RamFs`**:
+  - Reference in-memory backend with dense (`<= 2 MiB`) and sparse `64 KiB` page storage scaling up to `16 GiB`, `DMAPPEND` / `DMEXCL` / `DMTMP` bits, `S_ISGID` inheritance, and full `9p-dotfs` `sync` profile support.
 
 ---
 
-## 3. `crates/mdbase-9p-rs9p` (9P2000.L Adapter)
+## 2. `crates/false9-9p` (Pure-Rust Dual `9P2000` + `9P2000.L` Engine)
 
-Thin `rs9p::srv::Filesystem` wrapper translating between `rs9p` (`Tversion`, `Tattach`, `Twalk`, `Tgetattr`, `Tsetattr`, `Treaddir`, `Tlopen`, `Tlcreate`, `Tmkdir`, `Tread`, `Twrite`, `Tfsync`, `Trename`, `Trenameat`, `Tunlinkat`, `Tremove`, `Tclunk`, `Tstatfs`) and `mdbase-vfs` `VfsHandle`s.
+Replaces `rs9p` with a `#![forbid(unsafe_code)]`, runtime-modular codec and session server implementing Plan 9 `intro(5)` (`9P2000`) and Linux `v9fs` (`9P2000.L`):
 
-Because `mdbase-vfs` holds all VFS semantics, adding a `9P2000` adapter (e.g. `ninep` for `ad`/`9pfuse`/Plan 9 `$NAMESPACE`), FUSE, WebSocket-9P, macOS FileProvider, or iOS FFI requires only a thin translation crate like this one.
+- **Per-connection dialect negotiation (`Tversion`)**:
+  - `"9P2000.L"`: `Tlopen`, `Tlcreate`, `Tgetattr`, `Tsetattr`, `Treaddir`, `Trename`, `Trenameat`, `Tunlinkat`, `Tmkdir`, `Tsymlink`, `Treadlink`, `Tfsync`, `Tstatfs`, `Rlerror`.
+  - `"9P2000"`: `Topen`, `Tcreate`, `Tstat`, `Twstat`, `Tremove`, directory `Tread` packing Plan 9 `stat[n]` records, canonical Linux/Plan 9 `Rerror` strings.
+  - Enforces `NOTAG` rules, `Tversion` session reset/fid cleanup, `msize` frame bounds, raw-byte non-UTF-8 path preservation (for `9p-dotfs` byte-class escaping), and `Tflush` task cancellation without post-`Rflush` tag races.
+- **Transports**: Unix sockets (`serve_unix`), TCP (`serve_tcp`), WebSocket binary 9P frames (`serve_ws` for Wanix / browsers / Tailscale), and stdin/stdout (`serve_stdio`).
 
 ---
 
-## 4. `crates/mdbase-9p` (CLI Binary)
+## 3. `crates/mdbase-connect-client` (Standalone Rust SDK)
 
-Provides `connect`, `pair-direct`, `collections`, `disconnect`, and `serve` (supporting local daemon IPC, remote relay/hosted routes, direct self-hosted endpoints, and `--mock` demo mode).
+Self-contained `mdbase-connect` protocol client (`replica-client-api.md`, `mdb-cbor/1`, `Noise_IK_25519_ChaChaPoly_SHA256`):
+
+- **Zero-I/O core (`--no-default-features`)**: `MessageCarrier`, `FrameChannel`, `CollectionClient` multiplexed RPC actor with `cancel` on timeout/drop, push routing, P-256/RFC 8785 auth crypto, and `MockReplica`. Directly portable to `wasm32` or FFI.
+- **OS transports**: `native-ipc` (`replica.sock` + pinned `daemon.json`), `ws-relay` (Connect relay, hosted Worker, self-hosted `pair-direct`), and `native-oauth` (RFC 8252 loopback OAuth + PKCE).
+
+---
+
+## 4. `crates/mdbase-vfs` (Domain VFS Core)
+
+Pure async Rust collection semantics on top of `false9` and `mdbn-core`:
+
+- **`CollectionStore`**:
+  - Embeds `mdbn_core::state::MemState` and compiles live `Catalog` schemas directly from hydrated resources (`mdbase.yaml`, `_types/*`, `_contracts/*`).
+  - Maintains `RawEntry` metadata, `9p-dotfs` versions aligned with `EventLog` sequences, bounded 64 MiB LRU `BlobCache` & `content_by_b3` caches, and dual `EventLog`s (`/raw/.fs/events` and root `/.fs/events`).
+  - Handles local-echo reconciliation (`RemoteRefresh::Unchanged` + `coalesce_changes_by_path`) and clean rollback of `pending_truncates` / `pending_empty_creates` if a write fails remote validation.
+- **Mount Topology (`MdbaseVfs`)**:
+  - `/raw` (`RawService`, also attachable directly via `aname="raw"`): read/write records & blobs, read-only resources (`mdbase.yaml`, `_types/*`), `DMTMP` atomic-save staging, Wanix 2-phase empty-create & `wstat(0)` staging, and `/raw/.fs/` (`full_sync`).
+  - `/.fs`: root walk-only `DotFsService` (`watchable_readonly`).
+  - `/.mdbase` (`MdbaseCtlService`): walk-only `status`, `ctl`, `errors`, `rejected/` (zero-data-loss preserved write buffers), and `holds/`.
+- **Slice 2 Extension Hooks (`view_host.rs`)**:
+  - Format-agnostic `ProjectedRecord`, `MutationIntent`, `ProjectionProvider`, `ProjectionHost`, and `apply_mutation_intent` built so Slice 2 Lua and Nushell namespace engines share the exact same canonical domain layer and bidirectional mutation pipeline.
+
+---
+
+## 5. `crates/mdbase-9p` (CLI Binary)
+
+Provides `connect`, `pair-direct`, `collections`, `disconnect`, and `serve` (supporting connected collections, `--local-only`, `--remote-only`, `--poll-interval`, `--mock`, `--ramfs`, `--unix`, `--tcp`, `--ws`, and `--stdio`).
+
+---
+
+## 6. Conformance & Workload Simulation
+
+- **Unit & Integration Tests**: `cargo test --workspace` covers wire framing, `false9` union binds / `9p-dotfs`, SDK RPC/auth/reconnect, and `mdbase-vfs` semantics (`DMTMP`, Wanix 2-phase writes, rejection rollback, live sync, Slice 2 hooks).
+- **Seeded Differential & Workload Simulator ([`workload_sim_tests.rs`](crates/mdbase-vfs/tests/workload_sim_tests.rs))**:
+  - Deterministic `SplitMix64` simulation running `fsx`-style sparse/overlapping 9P2000.L wire I/O, truncations, symlinks, cross-dir renames, paginated `readdir`, and `/.fs/{index,events}` audits against `RamFs`.
+  - Multi-editor (`DMTMP` swap saves, `O_TRUNC` in-place saves, Wanix 2-phase creates), validation rejection + `/.mdbase/rejected/` recovery, read-only resource checks, Yazi file-manager moves/deletes, and concurrent `MockReplica` external push convergence against `MdbaseVfs`.
+- **External Conformance Harnesses**:
+  - `progrium/dotfs conform`: validates `index`, `events`, `ctl`, and `stage/` profiles (`read-only cache`, `watchable`, `sync`) against both `--ramfs` and `--mock -aname raw`.
+  - `virgil`: stop-and-teach conformance corpus for both `--track=styx` (`9P2000`) and `--track=dotl` (`9P2000.L`).

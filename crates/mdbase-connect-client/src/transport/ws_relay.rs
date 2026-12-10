@@ -317,6 +317,11 @@ pub async fn connect_remote_route_session(
         .map_err(|_| MdbaseError::Auth("stored noise_sk must be 32 bytes".into()))?;
 
     let mut last_err: Option<MdbaseError> = None;
+    tracing::info!(
+        targets = route.targets.len(),
+        grant = %route.grant,
+        "resolved Connect route targets"
+    );
     for target in ordered_route_targets(&route.targets) {
         match connect_one_target_session(
             target,
@@ -331,7 +336,12 @@ pub async fn connect_remote_route_session(
         {
             Ok(session) => return Ok(session),
             Err(e) => {
-                tracing::debug!(device = %target.device, kind = %target.kind, error = %e, "target attempt failed");
+                tracing::warn!(
+                    device = %target.device,
+                    kind = %target.kind,
+                    error = %e,
+                    "replica target attempt failed"
+                );
                 last_err = Some(e);
             }
         }
@@ -388,41 +398,92 @@ async fn connect_one_target_session(
         target_device: dev_b16.0,
     };
 
+    tracing::info!(
+        kind = %target.kind,
+        device = %target.device,
+        online = ?target.online,
+        "connecting to replica target"
+    );
+
     if let Some(relay_col) = &target.relay_collection {
+        return connect_relay_target(
+            target,
+            access_token,
+            relay_col,
+            route_grant_str,
+            client_noise_sk,
+            &remote_pk,
+            prologue,
+            client_info,
+        )
+        .await;
+    }
+
+    connect_direct_or_hosted_target(target, client_noise_sk, &remote_pk, prologue, client_info)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_relay_target(
+    target: &RouteTarget,
+    access_token: &str,
+    relay_col: &str,
+    route_grant_str: &str,
+    client_noise_sk: &[u8; 32],
+    remote_pk: &[u8; 32],
+    prologue: Prologue,
+    client_info: &ClientInfo,
+) -> Result<ConnectedSession> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let carrier = RelayPipeCarrier::connect(
             &target.url,
             access_token,
             relay_col,
             route_grant_str,
             &target.device,
-            &remote_pk,
+            remote_pk,
         )
         .await?;
         let (channel, hello) = NoiseClientSession::handshake(
             Box::new(carrier),
             client_noise_sk,
-            &remote_pk,
+            remote_pk,
             prologue,
             false,
             client_info,
         )
         .await?;
-        return Ok(ConnectedSession {
+        Ok(ConnectedSession {
             channel,
             hello,
             transport_label: format!("relay:{}", target.device),
-        });
-    }
+        })
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(MdbaseError::Transport(format!(
+            "timed out connecting to relay target {}",
+            target.device
+        )))
+    })
+}
 
+async fn connect_direct_or_hosted_target(
+    target: &RouteTarget,
+    client_noise_sk: &[u8; 32],
+    remote_pk: &[u8; 32],
+    prologue: Prologue,
+    client_info: &ClientInfo,
+) -> Result<ConnectedSession> {
     let send_preamble = target.kind == "hosted";
     let retry_delays_secs: &[u64] = if send_preamble { &[1, 2, 3] } else { &[] };
     for attempt in 0..=retry_delays_secs.len() {
-        let res = async {
+        let res = tokio::time::timeout(std::time::Duration::from_secs(12), async {
             let carrier = HostedWsCarrier::connect(&target.url).await?;
             let (channel, hello) = NoiseClientSession::handshake(
                 Box::new(carrier),
                 client_noise_sk,
-                &remote_pk,
+                remote_pk,
                 prologue,
                 send_preamble,
                 client_info,
@@ -433,8 +494,14 @@ async fn connect_one_target_session(
                 hello,
                 transport_label: format!("{}:{}", target.kind, target.device),
             })
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(MdbaseError::Transport(format!(
+                "timed out connecting to {} target {}",
+                target.kind, target.device
+            )))
+        });
 
         match res {
             Ok(session) => return Ok(session),
@@ -442,7 +509,7 @@ async fn connect_one_target_session(
                 let Some(&delay_secs) = retry_delays_secs.get(attempt) else {
                     return Err(MdbaseError::Transport(msg));
                 };
-                tracing::debug!(
+                tracing::info!(
                     device = %target.device,
                     attempt = attempt.saturating_add(1),
                     delay_secs,

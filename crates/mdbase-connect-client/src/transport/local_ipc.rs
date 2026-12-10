@@ -174,32 +174,36 @@ pub async fn connect_local_ipc_session(
     client_noise_secret: &[u8; 32],
     client_info: &ClientInfo,
 ) -> Result<ConnectedSession> {
-    let stream = UnixStream::connect(socket_path).await.map_err(|e| {
-        MdbaseError::Transport(format!(
-            "connect local replica socket {}: {e}",
-            socket_path.display()
-        ))
-    })?;
-    let carrier = LengthPrefixedU16Carrier::new(stream);
-    let prologue = Prologue {
-        collection: collection_id,
-        grant: grant_id,
-        target_device: daemon.device_id,
-    };
-    let (channel, hello) = NoiseClientSession::handshake(
-        Box::new(carrier),
-        client_noise_secret,
-        &daemon.noise_pk,
-        prologue,
-        true,
-        client_info,
-    )
-    .await?;
-    Ok(ConnectedSession {
-        channel,
-        hello,
-        transport_label: format!("local_ipc:{}", socket_path.display()),
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let stream = UnixStream::connect(socket_path).await.map_err(|e| {
+            MdbaseError::Transport(format!(
+                "connect local replica socket {}: {e}",
+                socket_path.display()
+            ))
+        })?;
+        let carrier = LengthPrefixedU16Carrier::new(stream);
+        let prologue = Prologue {
+            collection: collection_id,
+            grant: grant_id,
+            target_device: daemon.device_id,
+        };
+        let (channel, hello) = NoiseClientSession::handshake(
+            Box::new(carrier),
+            client_noise_secret,
+            &daemon.noise_pk,
+            prologue,
+            true,
+            client_info,
+        )
+        .await?;
+        Ok(ConnectedSession {
+            channel,
+            hello,
+            transport_label: format!("local_ipc:{}", socket_path.display()),
+        })
     })
+    .await
+    .map_err(|_| MdbaseError::Timeout)?
 }
 
 /// Connect to a local `mdbn-daemon` replica socket using Noise IK over `u16be` framing.

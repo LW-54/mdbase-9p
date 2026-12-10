@@ -612,10 +612,11 @@ async fn cmd_serve(
         None => None,
     };
     let extra_srv = parse_srv_specs(&source.srv)?;
+    let seed_in_bg = source.init_9p;
     let config = VfsConfig {
         namespace_script,
         extra_srv,
-        init_9p: source.init_9p,
+        init_9p: false,
         srv_dialer: Some(Arc::new(Proxy9pDialer)),
     };
 
@@ -655,6 +656,28 @@ async fn cmd_serve(
             capabilities = ?caps,
             "grant does not include `records.create` or `records.edit` — writes will be rejected by mdbase; re-run `mdbase-9p connect` and enable write permissions"
         );
+    }
+
+    if seed_in_bg {
+        let vfs_bg = vfs.clone();
+        tokio::spawn(async move {
+            tracing::info!("seeding starter _9p/* files in background");
+            match vfs_bg.seed_starter_9p().await {
+                Ok(created) => {
+                    tracing::info!(
+                        created = created.len(),
+                        files = ?created,
+                        "finished seeding starter _9p/* files in background"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to seed starter _9p/* files in background; continuing with built-in starter namespace"
+                    );
+                }
+            }
+        });
     }
 
     serve_transport(transport_args, vfs.service(), &transport_label).await

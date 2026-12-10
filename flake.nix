@@ -137,6 +137,11 @@
                     esac
                   done
                   target="''${1:-}"
+                  if [[ "$target" == --* ]] && [ "$target" != "--mock" ]; then
+                    echo "Unexpected flag '$target' as collection target (pass collection alias without '--', e.g. 'mdbase-mount --init-9p notes')." >&2
+                    echo "Usage: mdbase-mount [--init-9p] [--namespace FILE] [--srv MOUNT=ADDR] [alias|--mock] [dir]" >&2
+                    exit 2
+                  fi
                   mnt="''${2:-/tmp/mdbase-mnt}"
                   user_tag="''${USER:-user}"
                   sock="/tmp/mdbase-9p-''${user_tag}.sock"
@@ -175,7 +180,15 @@
                   srv_pid=$!
                   echo "$srv_pid" >"$pidfile"
 
-                  for _ in $(seq 1 60); do
+                  printed_lines=0
+                  for _ in $(seq 1 240); do
+                    if [ -f "$log" ]; then
+                      total_lines="$(wc -l <"$log" 2>/dev/null || echo 0)"
+                      if [ "$total_lines" -gt "$printed_lines" ]; then
+                        tail -n +"$((printed_lines + 1))" "$log"
+                        printed_lines="$total_lines"
+                      fi
+                    fi
                     if [ -S "$sock" ]; then
                       break
                     fi

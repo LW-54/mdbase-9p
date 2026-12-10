@@ -118,7 +118,8 @@ impl ConnectAuthClient {
         })?;
         let origin = parsed.origin().ascii_serialization();
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| MdbaseError::Transport(format!("build HTTP client: {e}")))?;
@@ -334,6 +335,8 @@ impl ConnectAuthClient {
             ));
         }
 
+        tracing::info!(server = %self.server, "refreshing Connect OAuth access token");
+
         let body_str = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "refresh_token")
             .append_pair("refresh_token", &grant.refresh_token)
@@ -425,6 +428,11 @@ impl ConnectAuthClient {
                 .ensure_access_token(store, &current, attempt > 0)
                 .await?;
             current = updated;
+            tracing::info!(
+                server = %self.server,
+                collection_id = %current.collection_id,
+                "resolving Connect collection route"
+            );
             let url = format!(
                 "{}/v1/next/collections/{}/route",
                 self.server, current.collection_id

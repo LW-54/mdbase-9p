@@ -297,8 +297,13 @@ impl MdbaseVfs {
     /// Returns [`VfsError`] if remote hydration or namespace evaluation fails.
     pub async fn hydrate(&self) -> VfsResult<()> {
         self.store.hydrate().await?;
-        if self.config.init_9p {
-            let _ = self.seed_starter_9p().await?;
+        if self.config.init_9p
+            && let Err(err) = self.seed_starter_9p().await
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to seed starter _9p/* files during hydration; continuing with built-in starter namespace"
+            );
         }
         self.reload_namespace().await
     }

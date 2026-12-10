@@ -803,35 +803,26 @@ impl CollectionStore {
     }
 
     async fn hydrate_locked(&self) -> VfsResult<()> {
+        let first_hydration = !self.state.read().await.sync_state.hydrated;
+        if first_hydration {
+            tracing::info!("hydrating collection metadata and records");
+        }
         // Anchor changes cursor BEFORE reading snapshot so concurrent writes during
         // initial hydration are replayed on the next changes pass instead of skipped.
         let initial_changes = self.client.changes(None, Some(256), true).await.ok();
-        let desc = self
-            .client
-            .describe(false)
-            .await
-            .map_err(VfsError::from_client)?;
         let include = Include {
             effective: Some(false),
             body: Some(false),
             document: Some(true),
             diagnostics: Some(false),
         };
-        let records = self
-            .client
-            .query_all(WireValue::Map(Vec::new()), include)
-            .await
-            .map_err(VfsError::from_client)?;
-        let files = self
-            .client
-            .list_all_files(None)
-            .await
-            .map_err(VfsError::from_client)?;
-        let resources = self
-            .client
-            .list_all_resources(None, true)
-            .await
-            .map_err(VfsError::from_client)?;
+        let (desc, records, files, resources) = tokio::try_join!(
+            self.client.describe(false),
+            self.client.query_all(WireValue::Map(Vec::new()), include),
+            self.client.list_all_files(None),
+            self.client.list_all_resources(None, true),
+        )
+        .map_err(VfsError::from_client)?;
 
         let loaded_resources = self.load_resource_texts(resources).await;
         let hydrated_blobs = self.prefetch_small_files(&files).await;
@@ -941,7 +932,9 @@ impl CollectionStore {
     async fn prefetch_small_files(&self, files: &[FileView]) -> BTreeMap<String, Bytes> {
         let mut map = BTreeMap::new();
         for f in files {
-            if f.size <= MAX_HYDRATE_BLOB_BYTES
+            let clean = f.path.trim_start_matches('/');
+            if clean.starts_with("_9p/")
+                && f.size <= MAX_HYDRATE_BLOB_BYTES
                 && let Ok((_, bytes)) = self
                     .client
                     .read_file(RecordTarget::Path(f.path.clone()), None, None)

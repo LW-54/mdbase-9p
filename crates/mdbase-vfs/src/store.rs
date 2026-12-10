@@ -933,7 +933,10 @@ impl CollectionStore {
         let mut map = BTreeMap::new();
         for f in files {
             let clean = f.path.trim_start_matches('/');
-            if clean.starts_with("_9p/")
+            let is_base = std::path::Path::new(clean)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("base"));
+            if (clean.starts_with("_9p/") || is_base)
                 && f.size <= MAX_HYDRATE_BLOB_BYTES
                 && let Ok((_, bytes)) = self
                     .client
@@ -3910,64 +3913,14 @@ pub enum RecordFacet {
     Frontmatter,
 }
 
-fn slice_record_facet<'a>(path: &str, source: &'a str, facet: RecordFacet) -> &'a str {
+fn slice_record_facet(path: &str, source: &str, facet: RecordFacet) -> String {
     match facet {
-        RecordFacet::Source => source,
-        RecordFacet::Body => {
-            if RecordFormat::for_path(path) == RecordFormat::YamlDocument {
-                return "";
-            }
-            let after_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
-            let eol_len = if after_bom.starts_with("---\r\n") {
-                5
-            } else if after_bom.starts_with("---\n") {
-                4
-            } else {
-                return source;
-            };
-            let rest = after_bom.get(eol_len..).unwrap_or("");
-            if let Some(body) = rest.strip_prefix("---\r\n") {
-                return body;
-            }
-            if let Some(body) = rest.strip_prefix("---\n") {
-                return body;
-            }
-            if let Some(pos) = rest.find("\n---\r\n") {
-                return rest.get(pos.saturating_add(6)..).unwrap_or("");
-            }
-            if let Some(pos) = rest.find("\n---\n") {
-                return rest.get(pos.saturating_add(5)..).unwrap_or("");
-            }
-            if rest.ends_with("\n---") || rest == "---" {
-                return "";
-            }
-            source
-        }
-        RecordFacet::Frontmatter => {
-            if RecordFormat::for_path(path) == RecordFormat::YamlDocument {
-                return source.strip_prefix('\u{feff}').unwrap_or(source);
-            }
-            let after_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
-            let eol_len = if after_bom.starts_with("---\r\n") {
-                5
-            } else if after_bom.starts_with("---\n") {
-                4
-            } else {
-                return "";
-            };
-            let rest = after_bom.get(eol_len..).unwrap_or("");
-            if rest.starts_with("---\n") || rest.starts_with("---\r\n") || rest == "---" {
-                return "";
-            }
-            if let Some(pos) = rest.find("\n---\r\n").or_else(|| rest.find("\n---\n")) {
-                return rest.get(..pos.saturating_add(1)).unwrap_or("");
-            }
-            if rest.ends_with("\n---") {
-                let trimmed = rest.strip_suffix("---").unwrap_or("");
-                return trimmed;
-            }
-            ""
-        }
+        RecordFacet::Source => source.to_owned(),
+        RecordFacet::Body => CoreDocument::parse_at(path, source).body().to_owned(),
+        RecordFacet::Frontmatter => CoreDocument::parse_at(path, source)
+            .frontmatter_source()
+            .unwrap_or("")
+            .to_owned(),
     }
 }
 

@@ -28,9 +28,10 @@ use mdbn_core::state::{MemState, StateView as _};
 use mdbn_core::value::{Map as CoreMap, Value as CoreValue};
 use mdbn_core::views::bases::{
     AdmittedBasesView, BASES_CONTRACT, BaseFields, BaseRecord, BaseView, BasesDisplayCell,
-    BasesLinkMemo, BasesLinks, Bindings, CapturedFile, CapturedFileBindings, FileTimeAvailability,
-    NullOrder, OrderingCapture, PropertySelector, RuntimeValue, StringOrder, TypedSortRow,
-    WorkBudget, capture_source_tags, classify_base_record, order_typed_rows,
+    BasesLinkMemo, BasesLinks, BasesTimezone, Bindings, CapturedClock, CapturedFile,
+    CapturedFileBindings, FileTimeAvailability, NullOrder, OrderingCapture, PropertySelector,
+    RuntimeValue, StringOrder, TypedSortRow, WorkBudget, capture_source_tags, classify_base_record,
+    order_typed_rows,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use tokio::sync::{Mutex, RwLock};
@@ -92,7 +93,8 @@ impl ViewsService {
         let joined = segs.join("/");
         let ns_opt = self.ns.read().await.as_ref().and_then(Weak::upgrade);
         if let Some(ns) = ns_opt
-            && let Ok(resolved) = ns.resolve_bind_source(&format!("/{joined}")).await
+            && let Some(resolved) =
+                crate::resolve_valid_over_target(&ns, &format!("/{joined}")).await
         {
             return Ok(resolved);
         }
@@ -966,11 +968,11 @@ fn execute_base_view(
     };
     let times = FileTimeAvailability {
         created: false,
-        modified: false,
+        modified: true,
         tags: true,
     };
     let admitted = AdmittedBasesView::compile(fields, &effective_view, times, budget).ok()?;
-    let matched = collect_base_matches(mem, source_path, &admitted);
+    let matched = collect_base_matches(mem, entries, source_path, &admitted);
     let ordered = order_base_indices(&matched, &admitted);
     let table_cols = build_base_columns(&admitted);
     let (table_rows, grouped_files, json_rows) = collect_base_rows(
@@ -1017,6 +1019,7 @@ fn execute_base_view(
 
 fn collect_base_matches(
     mem: &MemState,
+    entries: &BTreeMap<String, crate::store::RawEntry>,
     source_path: &str,
     admitted: &AdmittedBasesView,
 ) -> Vec<(
@@ -1025,6 +1028,11 @@ fn collect_base_matches(
 )> {
     let link_memo = BasesLinkMemo::default();
     let bases_links = BasesLinks::new(mem, &link_memo);
+    let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+    let mut clock_budget = WorkBudget::new();
+    let clock = BasesTimezone::capture("UTC", &mut clock_budget)
+        .ok()
+        .and_then(|z| CapturedClock::new(now_ms, z, &mut clock_budget).ok());
     let mut matched = Vec::new();
     for id in mem.record_ids() {
         let Some(rec) = mem.record(&id) else {
@@ -1035,11 +1043,14 @@ fn collect_base_matches(
         }
         let doc = CoreDocument::parse_at(&rec.path, &*rec.source);
         let mut row_budget = WorkBudget::new();
+        let modified_ms = entries
+            .get(&rec.path)
+            .map_or(now_ms, |e| e.mtime_sec.saturating_mul(1000));
         let Ok(cap_file) = CapturedFile::new(
             &rec.path,
             Some(u64::try_from(rec.source.len()).unwrap_or(0)),
             None,
-            None,
+            Some(modified_ms),
             &mut row_budget,
         ) else {
             continue;
@@ -1049,9 +1060,12 @@ fn collect_base_matches(
         else {
             continue;
         };
-        let bindings = Bindings::raw(doc.frontmatter())
+        let mut bindings = Bindings::raw(doc.frontmatter())
             .with_file(fb)
             .with_links(bases_links);
+        if let Some(c) = clock {
+            bindings = bindings.with_clock(c);
+        }
         if let Ok(Some(proj)) = admitted.project(bindings, &mut row_budget, &|| false) {
             matched.push((rec, proj));
         }
@@ -2243,40 +2257,71 @@ async fn unlink_over(svc: &dyn Service, path: &str) -> F9Result<()> {
 }
 
 async fn collect_over_sizes(svc: &dyn Service) -> F9Result<BTreeMap<String, (u64, i64)>> {
+    const MAX_COLLECT_DEPTH: usize = 32;
     let root = svc.attach("", "views", None).await?;
+    let root_qid = root.qid();
+    if !root_qid.qtype.is_dir() {
+        let _ = root.clunk().await;
+        return Ok(BTreeMap::new());
+    }
     let mut out = BTreeMap::new();
-    let res = walk_collect_sizes_inner(&root, "", &mut out).await;
-    let _ = root.clunk().await;
-    res?;
-    Ok(out)
-}
+    let mut stack = vec![(
+        root,
+        String::new(),
+        0_usize,
+        std::collections::BTreeSet::from([root_qid.path]),
+    )];
+    let mut first_err: Option<Error> = None;
 
-async fn walk_collect_sizes_inner(
-    dir_fid: &Arc<dyn Fid>,
-    prefix: &str,
-    out: &mut BTreeMap<String, (u64, i64)>,
-) -> F9Result<()> {
-    let cloned = dir_fid.clone_fid().await?;
-    cloned.open(OpenFlags::read_only()).await?;
-    let entries = cloned.readdir().await;
-    let _ = cloned.clunk().await;
-    for st in entries? {
-        if st.name == ".fs" || st.name == "@sx" || st.name == "@q" {
+    while let Some((dir_fid, prefix, depth, ancestors)) = stack.pop() {
+        if first_err.is_some() {
+            let _ = dir_fid.clunk().await;
             continue;
         }
-        let rel = join_rel(prefix, &st.name);
-        if st.qid.qtype.is_dir() {
-            if let Ok((_, Some(sub))) = dir_fid.walk(&[st.name]).await {
-                let res = Box::pin(walk_collect_sizes_inner(&sub, &rel, out)).await;
-                let _ = sub.clunk().await;
-                res?;
+        let dir_res: F9Result<()> = async {
+            let cloned = dir_fid.clone_fid().await?;
+            let rd = async {
+                cloned.open(OpenFlags::read_only()).await?;
+                cloned.readdir().await
             }
-        } else {
-            let mtime = i64::try_from(st.mtime_sec).unwrap_or(0);
-            out.insert(rel, (st.size, mtime));
+            .await;
+            let _ = cloned.clunk().await;
+            for st in rd? {
+                if st.name == ".fs" || st.name.starts_with('@') {
+                    continue;
+                }
+                let rel = join_rel(&prefix, &st.name);
+                if st.qid.qtype.is_dir() {
+                    if depth < MAX_COLLECT_DEPTH
+                        && !ancestors.contains(&st.qid.path)
+                        && let Ok((_, Some(sub))) = dir_fid.walk(&[st.name]).await
+                    {
+                        let sub_qpath = sub.qid().path;
+                        if ancestors.contains(&sub_qpath) {
+                            let _ = sub.clunk().await;
+                        } else {
+                            let mut next_anc = ancestors.clone();
+                            next_anc.insert(sub_qpath);
+                            stack.push((sub, rel, depth.saturating_add(1), next_anc));
+                        }
+                    }
+                } else {
+                    let mtime = i64::try_from(st.mtime_sec).unwrap_or(0);
+                    out.insert(rel, (st.size, mtime));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        let _ = dir_fid.clunk().await;
+        if let Err(err) = dir_res {
+            first_err = Some(err);
         }
     }
-    Ok(())
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 fn slice_bytes(buf: &[u8], offset: u64, count: u32) -> Bytes {

@@ -603,6 +603,34 @@ fn into_service<T: Service>(svc: Arc<T>) -> Arc<dyn Service> {
     svc
 }
 
+pub(crate) fn is_combinator_builder_fid(fid: &dyn Fid) -> bool {
+    srv_query::is_query_builder_fid(fid) || srv_structex::is_sx_builder_fid(fid)
+}
+
+pub(crate) async fn resolve_valid_over_target(
+    ns: &Namespace,
+    mount_path: &str,
+) -> Option<Arc<dyn Service>> {
+    let norm = if mount_path.starts_with('/') {
+        mount_path.to_owned()
+    } else {
+        format!("/{mount_path}")
+    };
+    if norm == "/"
+        || norm == "/srv"
+        || norm.starts_with("/srv/")
+        || norm == "/.fs"
+        || norm.starts_with("/.fs/")
+    {
+        return None;
+    }
+    let resolved = ns.resolve_bind_source(&norm).await.ok()?;
+    let probe = resolved.attach("", "over-check", None).await.ok()?;
+    let ok = probe.qid().qtype.is_dir() && !is_combinator_builder_fid(probe.as_ref());
+    let _ = probe.clunk().await;
+    ok.then_some(resolved)
+}
+
 struct HiddenDotFsService(Arc<DotFsService>);
 
 #[async_trait]

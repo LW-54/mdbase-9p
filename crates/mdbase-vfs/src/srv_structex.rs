@@ -22,13 +22,13 @@ use false9::structex::{
     project_inline, project_subfiles,
 };
 use false9::{
-    DMDIR, Error, Fid, Namespace, OpenFlags, Qid, Result as F9Result, Service, Stat, StatChanges,
-    StatFs, SubtreeService, is_valid_component, qid_path, validate_open_dir,
+    DMDIR, Errno, Error, Fid, Namespace, OpenFlags, Qid, Result as F9Result, Service, Stat,
+    StatChanges, StatFs, SubtreeService, is_valid_component, qid_path, validate_open_dir,
 };
-use mdbase_connect_client::types::{BodyEdit, DataMap, Op, Text, Update, Value as WireValue};
+use mdbase_connect_client::types::{B32, BodyEdit, DataMap, Op, Text, Update, Value as WireValue};
 use mdbn_core::cel::{self, CelValue, ast::Expr as CelExpr};
 use mdbn_core::doc::Document as CoreDocument;
-use mdbn_core::ids::RecordId;
+use mdbn_core::ids::{Hash, RecordId};
 use mdbn_core::links::CelLinks;
 use mdbn_core::state::StateView as _;
 use mdbn_core::value::{Map as CoreMap, Value as CoreValue};
@@ -58,11 +58,26 @@ pub(crate) enum OverBacking {
     Generic,
 }
 
+type SealedSxCacheEntry = (
+    Option<Arc<dyn Service>>,
+    Vec<String>,
+    Arc<StructexTreeService>,
+);
+
+fn same_opt_service(a: Option<&Arc<dyn Service>>, b: Option<&Arc<dyn Service>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
 /// Top-level combinator factory mounted at `/srv/structex`.
 pub struct StructexService {
     store: Arc<CollectionStore>,
     ns: RwLock<Option<Weak<Namespace>>>,
     portal_hub: Arc<PortalHub>,
+    sealed_cache: Arc<Mutex<Vec<SealedSxCacheEntry>>>,
 }
 
 impl StructexService {
@@ -73,6 +88,7 @@ impl StructexService {
             store,
             ns: RwLock::new(None),
             portal_hub,
+            sealed_cache: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -83,20 +99,16 @@ impl StructexService {
 
     /// Open an already-scoped builder fid entered via a walk-only `@sx` portal.
     pub(crate) fn open_scoped_fid(self: &Arc<Self>, scope: &PortalScope) -> Arc<dyn Fid> {
-        let builder = SxBuilderState {
-            over_segments: None,
-            pinned_over: Some(Arc::clone(&scope.over_service)),
-            dir_prefix: scope.dir_prefix.clone(),
-            rule_path: None,
-            ops: Vec::new(),
-            active_op: None,
-        };
+        let pinned_over = Some(Arc::clone(&scope.over_service));
+        let qid = sx_builder_qid(true, &scope.dir_prefix, &[]);
         Arc::new(SxBuilderFid {
             svc: Arc::clone(self),
-            state: Mutex::new(SxFidInner::Building(builder)),
+            pinned_over,
+            dir_prefix: scope.dir_prefix.clone(),
+            segments: Vec::new(),
             uname: "portal".to_owned(),
             n_uname: None,
-            qid: StdMutex::new(builder_qid("portal-root")),
+            qid: StdMutex::new(qid),
         })
     }
 
@@ -131,7 +143,7 @@ impl StructexService {
         let ns_opt = self.ns.read().await.as_ref().and_then(Weak::upgrade);
         if let Some(ns) = ns_opt {
             let source_path = format!("/{joined}");
-            if let Ok(resolved) = ns.resolve_bind_source(&source_path).await {
+            if let Some(resolved) = crate::resolve_valid_over_target(&ns, &source_path).await {
                 return Ok((resolved, backing));
             }
         }
@@ -175,6 +187,21 @@ impl StructexService {
         self: &Arc<Self>,
         builder: SxBuilderState,
     ) -> F9Result<Arc<StructexTreeService>> {
+        let pinned_key = builder.pinned_over.clone();
+        let trail_key = builder.trail.clone();
+        let cached = {
+            let cache = self.sealed_cache.lock().await;
+            cache
+                .iter()
+                .find(|(pinned, trail, _)| {
+                    same_opt_service(pinned.as_ref(), pinned_key.as_ref()) && *trail == trail_key
+                })
+                .map(|(_, _, tree)| Arc::clone(tree))
+        };
+        if let Some(tree) = cached {
+            return Ok(tree);
+        }
+
         let (over_svc, mut backing) = self
             .resolve_over(
                 builder.over_segments.as_deref(),
@@ -193,15 +220,44 @@ impl StructexService {
                 .collect();
             Arc::new(SubtreeService::new(over_svc, String::new(), subs))
         };
+        let over_root_qpath = match scoped_over.attach("", "qid-seed", None).await {
+            Ok(probe) => {
+                let qp = probe.qid().path;
+                let _ = probe.clunk().await;
+                qp
+            }
+            Err(_) => 0,
+        };
+        let qid_ns = format!(
+            "{SX_TREE_NS}:{over_root_qpath:016x}:{}:{}",
+            u8::from(pinned_key.is_some()),
+            trail_key.join("/")
+        );
         let program = self.load_program(&builder).await?;
-        Ok(StructexTreeService::new(
+        let tree = StructexTreeService::new(
             &self.store,
             scoped_over,
             backing,
             builder.rule_path,
             Arc::new(program),
             Arc::clone(&self.portal_hub),
-        ))
+            qid_ns,
+        );
+        let out_tree = {
+            let mut cache = self.sealed_cache.lock().await;
+            if let Some((_, _, existing)) = cache.iter().find(|(pinned, trail, _)| {
+                same_opt_service(pinned.as_ref(), pinned_key.as_ref()) && *trail == trail_key
+            }) {
+                Arc::clone(existing)
+            } else {
+                if cache.len() >= 128 {
+                    let _ = cache.remove(0);
+                }
+                cache.push((pinned_key, trail_key, Arc::clone(&tree)));
+                tree
+            }
+        };
+        Ok(out_tree)
     }
 }
 
@@ -218,11 +274,14 @@ impl Service for StructexService {
                 store: Arc::clone(&self.store),
                 ns: RwLock::new(self.ns.read().await.clone()),
                 portal_hub: Arc::clone(&self.portal_hub),
+                sealed_cache: Arc::clone(&self.sealed_cache),
             }),
-            state: Mutex::new(SxFidInner::Building(SxBuilderState::default())),
+            pinned_over: None,
+            dir_prefix: String::new(),
+            segments: Vec::new(),
             uname: uname.to_owned(),
             n_uname,
-            qid: StdMutex::new(builder_qid("root")),
+            qid: StdMutex::new(sx_builder_qid(false, "", &[])),
         });
         let trimmed = aname.trim().trim_matches('/');
         if trimmed.is_empty() {
@@ -267,6 +326,7 @@ impl Service for StructexService {
             store: Arc::clone(&self.store),
             ns: RwLock::new(self.ns.read().await.clone()),
             portal_hub: Arc::clone(&self.portal_hub),
+            sealed_cache: Arc::clone(&self.sealed_cache),
         });
         let sealed = match svc_copy.seal_tree(builder).await {
             Ok(s) => s.into_shared_service(),
@@ -302,7 +362,6 @@ enum PartialSxOp {
     Regex { cmd: &'static str },
     Cel { has_capture: bool },
     File { name: Option<String> },
-    Slice,
 }
 
 #[derive(Clone, Default)]
@@ -312,6 +371,7 @@ struct SxBuilderState {
     dir_prefix: String,
     rule_path: Option<String>,
     ops: Vec<String>,
+    trail: Vec<String>,
     active_op: Option<PartialSxOp>,
 }
 
@@ -345,9 +405,6 @@ impl SxBuilderState {
             PartialSxOp::File { name: Some(tpl) } => {
                 self.ops.push(format!("file({tpl:?})"));
             }
-            PartialSxOp::Slice => {
-                self.ops.push("slice".to_owned());
-            }
         }
         Ok(())
     }
@@ -371,13 +428,17 @@ impl SxBuilderState {
                 "@v" => self.active_op = Some(PartialSxOp::Regex { cmd: "v" }),
                 "@cel" => self.active_op = Some(PartialSxOp::Cel { has_capture: false }),
                 "@file" => self.active_op = Some(PartialSxOp::File { name: None }),
-                "@slice" => self.active_op = Some(PartialSxOp::Slice),
+                "@slice" => {
+                    self.ops.push("slice".to_owned());
+                    self.active_op = None;
+                }
                 _ => {
                     return Err(Error::invalid(format!(
                         "unknown structex combinator `{raw_seg}`"
                     )));
                 }
             }
+            self.trail.push(raw_seg.to_owned());
             return Ok(());
         }
 
@@ -389,38 +450,64 @@ impl SxBuilderState {
         };
         match active {
             PartialSxOp::Over => {
+                if raw_seg.starts_with('.') {
+                    return Err(Error::invalid(format!("invalid @over segment `{raw_seg}`")));
+                }
                 if let Some(ref mut segs) = self.over_segments {
                     segs.push(raw_seg.to_owned());
                 }
             }
             PartialSxOp::Rule => {
+                if raw_seg.starts_with('.') || decoded.trim_matches('/').is_empty() {
+                    return Err(Error::invalid(format!("invalid @rule `{decoded}`")));
+                }
                 self.rule_path = Some(decoded.trim_matches('/').to_owned());
                 self.active_op = None;
             }
             PartialSxOp::Regex { cmd } => {
+                if raw_seg.starts_with('.')
+                    && raw_seg
+                        .chars()
+                        .nth(1)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return Err(Error::invalid(format!("dotfile probe `{raw_seg}`")));
+                }
                 let escaped = escape_slash_delims(&decoded);
-                self.ops.push(format!("{cmd}/{escaped}/"));
+                let stmt = format!("{cmd}/{escaped}/");
+                let _ = parse_structex(&stmt)?;
+                self.ops.push(stmt);
                 self.active_op = None;
             }
             PartialSxOp::Cel { has_capture } => {
+                let valid_cap = decoded
+                    .strip_prefix('$')
+                    .is_some_and(|d| !d.is_empty() && d.parse::<usize>().is_ok());
+                if !valid_cap {
+                    return Err(Error::invalid(format!("invalid @cel capture `{decoded}`")));
+                }
                 self.ops.push(format!("cel({decoded})"));
                 *has_capture = true;
                 self.active_op = None;
             }
             PartialSxOp::File { name } => {
-                if name.is_none() {
-                    *name = Some(decoded);
-                } else {
-                    let tpl = name.take().unwrap_or_default();
-                    self.ops.push(format!("file({tpl:?}, {decoded})"));
+                if let Some(tpl) = name.as_deref() {
+                    let stmt = format!("file({tpl:?}, {decoded})");
+                    let _ = parse_structex(&stmt)?;
+                    let _ = name.take();
+                    self.ops.push(stmt);
                     self.active_op = None;
+                } else {
+                    if raw_seg.starts_with('.') || decoded.is_empty() {
+                        return Err(Error::invalid(format!(
+                            "invalid @file template `{decoded}`"
+                        )));
+                    }
+                    *name = Some(decoded);
                 }
             }
-            PartialSxOp::Slice => {
-                self.ops.push(format!("slice({decoded})"));
-                self.active_op = None;
-            }
         }
+        self.trail.push(raw_seg.to_owned());
         Ok(())
     }
 }
@@ -448,20 +535,240 @@ fn escape_slash_delims(s: &str) -> String {
     out
 }
 
-enum SxFidInner {
-    Building(SxBuilderState),
+const SX_ROOT_OPS: &[&str] = &[
+    "@@", "@cel", "@file", "@g", "@n", "@over", "@rule", "@slice", "@v", "@x", "@y",
+];
+const SX_FOLLOW_OPS: &[&str] = &[
+    "@@", "@cel", "@file", "@g", "@n", "@rule", "@slice", "@v", "@x", "@y",
+];
+
+fn encode_builder_component(s: &str) -> String {
+    if s == "." {
+        return "%2E".to_owned();
+    }
+    if s == ".." {
+        return "%2E%2E".to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if out.is_empty() && ch == '.' {
+            out.push_str("%2E");
+            continue;
+        }
+        let cp = u32::from(ch);
+        if matches!(ch, '/' | '%' | '@' | '\0') || cp < 0x20 || cp == 0x7F {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{cp:02X}");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sx_builder_qid(pinned: bool, dir_prefix: &str, segs: &[String]) -> Qid {
+    let mut key = if pinned {
+        format!("portal:{dir_prefix}")
+    } else {
+        "root".to_owned()
+    };
+    for seg in segs {
+        key.push('/');
+        key.push_str(seg);
+    }
+    Qid::dir(qid_path(SX_BUILD_NS, &key), 1)
+}
+
+fn map_builder_walk_err(err: Error) -> Error {
+    if err.errno == Errno::Einval {
+        Error::not_found(err.message)
+    } else {
+        err
+    }
 }
 
 struct SxBuilderFid {
     svc: Arc<StructexService>,
-    state: Mutex<SxFidInner>,
+    pinned_over: Option<Arc<dyn Service>>,
+    dir_prefix: String,
+    segments: Vec<String>,
     uname: String,
     n_uname: Option<u32>,
     qid: StdMutex<Qid>,
 }
 
-fn builder_qid(tag: &str) -> Qid {
-    Qid::dir(qid_path(SX_BUILD_NS, tag), 1)
+impl SxBuilderFid {
+    fn trail_qid(&self, segs: &[String]) -> Qid {
+        sx_builder_qid(self.pinned_over.is_some(), &self.dir_prefix, segs)
+    }
+
+    fn rebuild_state(&self, segs: &[String]) -> F9Result<SxBuilderState> {
+        let mut st = SxBuilderState {
+            pinned_over: self.pinned_over.clone(),
+            dir_prefix: self.dir_prefix.clone(),
+            ..SxBuilderState::default()
+        };
+        if !self.dir_prefix.is_empty() {
+            st.trail.push(format!("@scope:{}", self.dir_prefix));
+        }
+        for seg in segs {
+            st.push_segment(seg)?;
+        }
+        Ok(st)
+    }
+
+    async fn collect_rule_suggestions(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        names.insert(encode_builder_component("_9p/sx/inline.sx"));
+        let found: Vec<String> = self
+            .svc
+            .store
+            .with_state(|st| {
+                st.entries
+                    .keys()
+                    .filter(|p| {
+                        std::path::Path::new(p)
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("sx"))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .await;
+        for path in found {
+            names.insert(encode_builder_component(&path));
+        }
+        names.into_iter().collect()
+    }
+
+    async fn collect_over_suggestions(&self, over_segs: &[String]) -> (Vec<String>, bool) {
+        let mut suggestions = BTreeSet::new();
+        let mut can_finish = false;
+        let ns_opt = self.svc.ns.read().await.as_ref().and_then(Weak::upgrade);
+        let cur_prefix = if over_segs.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", over_segs.join("/"))
+        };
+        let child_prefix = if over_segs.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{cur_prefix}/")
+        };
+
+        if let Some(ns) = ns_opt {
+            for mount in ns.snapshot_mounts().await {
+                if crate::resolve_valid_over_target(&ns, &mount.target)
+                    .await
+                    .is_none()
+                {
+                    continue;
+                }
+                if let Some(rest) = mount.target.strip_prefix(&child_prefix)
+                    && !rest.is_empty()
+                    && let Some(seg) = rest.split('/').next()
+                    && !seg.is_empty()
+                {
+                    suggestions.insert(seg.to_owned());
+                }
+            }
+            if !over_segs.is_empty()
+                && let Some(resolved) = crate::resolve_valid_over_target(&ns, &cur_prefix).await
+            {
+                can_finish = true;
+                if let Ok(root) = resolved.attach("", "structex-ls", None).await {
+                    if root.open(OpenFlags::read_only()).await.is_ok()
+                        && let Ok(entries) = root.readdir().await
+                    {
+                        for st in entries {
+                            if st.qid.qtype.is_dir()
+                                && st.name != ".fs"
+                                && !st.name.starts_with('@')
+                            {
+                                suggestions.insert(st.name);
+                            }
+                        }
+                    }
+                    let _ = root.clunk().await;
+                }
+            }
+            return (suggestions.into_iter().collect(), can_finish);
+        }
+
+        match over_segs {
+            [] => {
+                suggestions.insert("n".to_owned());
+                suggestions.insert("raw".to_owned());
+            }
+            [a] if a == "n" => {
+                suggestions.insert("mdbase".to_owned());
+            }
+            [a, b] if a == "n" && b == "mdbase" => {
+                suggestions.insert("records".to_owned());
+                suggestions.insert("files".to_owned());
+                suggestions.insert("resources".to_owned());
+            }
+            [a, b, c] if a == "n" && b == "mdbase" && c == "records" => {
+                suggestions.insert("body".to_owned());
+                suggestions.insert("source".to_owned());
+                suggestions.insert("frontmatter".to_owned());
+            }
+            _ => {
+                can_finish = true;
+            }
+        }
+        (suggestions.into_iter().collect(), can_finish)
+    }
+
+    async fn readdir_entries(&self, state: &SxBuilderState) -> Vec<String> {
+        match &state.active_op {
+            None => SX_ROOT_OPS.iter().map(|s| (*s).to_owned()).collect(),
+            Some(PartialSxOp::Rule) => self.collect_rule_suggestions().await,
+            Some(PartialSxOp::Over) => {
+                let over_segs = state.over_segments.as_deref().unwrap_or(&[]);
+                let (mut entries, can_finish) = self.collect_over_suggestions(over_segs).await;
+                if can_finish {
+                    entries.extend(SX_FOLLOW_OPS.iter().map(|s| (*s).to_owned()));
+                }
+                entries
+            }
+            Some(PartialSxOp::Cel { has_capture: false }) => {
+                let mut out: Vec<String> = SX_ROOT_OPS.iter().map(|s| (*s).to_owned()).collect();
+                out.push("$1".to_owned());
+                out.push("$2".to_owned());
+                out
+            }
+            Some(PartialSxOp::File { name: Some(_) }) => {
+                SX_ROOT_OPS.iter().map(|s| (*s).to_owned()).collect()
+            }
+            Some(
+                PartialSxOp::Regex { .. }
+                | PartialSxOp::File { name: None }
+                | PartialSxOp::Cel { has_capture: true },
+            ) => Vec::new(),
+        }
+    }
+
+    async fn validate_walk_state(&self, state: &SxBuilderState) -> F9Result<()> {
+        if matches!(state.active_op, Some(PartialSxOp::Over))
+            && let Some(ref over_segs) = state.over_segments
+            && !over_segs.is_empty()
+        {
+            let (suggestions, can_finish) = self.collect_over_suggestions(over_segs).await;
+            if !can_finish && suggestions.is_empty() {
+                return Err(Error::not_found(format!(
+                    "no @over target at /{}",
+                    over_segs.join("/")
+                )));
+            }
+        }
+        if let Some(ref rule_path) = state.rule_path {
+            let _ = load_sx_rule(&self.svc.store, rule_path)
+                .await
+                .map_err(map_builder_walk_err)?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -471,12 +778,11 @@ impl Fid for SxBuilderFid {
     }
 
     async fn clone_fid(&self) -> F9Result<Arc<dyn Fid>> {
-        let builder = match &*self.state.lock().await {
-            SxFidInner::Building(b) => b.clone(),
-        };
         Ok(Arc::new(Self {
             svc: Arc::clone(&self.svc),
-            state: Mutex::new(SxFidInner::Building(builder)),
+            pinned_over: self.pinned_over.clone(),
+            dir_prefix: self.dir_prefix.clone(),
+            segments: self.segments.clone(),
             uname: self.uname.clone(),
             n_uname: self.n_uname,
             qid: StdMutex::new(self.qid()),
@@ -484,22 +790,47 @@ impl Fid for SxBuilderFid {
     }
 
     async fn walk(&self, wnames: &[String]) -> F9Result<(Vec<Qid>, Option<Arc<dyn Fid>>)> {
-        let mut builder = match &*self.state.lock().await {
-            SxFidInner::Building(b) => b.clone(),
-        };
         if wnames.is_empty() {
             return Ok((Vec::new(), Some(self.clone_fid().await?)));
         }
-
+        let mut cur_segs = self.segments.clone();
+        let mut builder = self
+            .rebuild_state(&cur_segs)
+            .map_err(map_builder_walk_err)?;
         let mut qids = Vec::with_capacity(wnames.len());
+
         for (idx, w) in wnames.iter().enumerate() {
+            if w == "." {
+                qids.push(self.trail_qid(&cur_segs));
+                continue;
+            }
+            if w == ".." {
+                let _ = cur_segs.pop();
+                builder = self
+                    .rebuild_state(&cur_segs)
+                    .map_err(map_builder_walk_err)?;
+                qids.push(self.trail_qid(&cur_segs));
+                continue;
+            }
             if w == "@@" {
                 if let Err(err) = builder.finish_active() {
-                    return if idx == 0 { Err(err) } else { Ok((qids, None)) };
+                    let mapped = map_builder_walk_err(err);
+                    return if idx == 0 {
+                        Err(mapped)
+                    } else {
+                        Ok((qids, None))
+                    };
                 }
                 let sealed = match self.svc.seal_tree(builder).await {
                     Ok(s) => s.into_shared_service(),
-                    Err(err) => return if idx == 0 { Err(err) } else { Ok((qids, None)) },
+                    Err(err) => {
+                        let mapped = map_builder_walk_err(err);
+                        return if idx == 0 {
+                            Err(mapped)
+                        } else {
+                            Ok((qids, None))
+                        };
+                    }
                 };
                 let sealed_root = match sealed.attach("", &self.uname, self.n_uname).await {
                     Ok(f) => f,
@@ -519,9 +850,23 @@ impl Fid for SxBuilderFid {
                 return Ok((qids, dest));
             }
             if let Err(err) = builder.push_segment(w) {
-                return if idx == 0 { Err(err) } else { Ok((qids, None)) };
+                let mapped = map_builder_walk_err(err);
+                return if idx == 0 {
+                    Err(mapped)
+                } else {
+                    Ok((qids, None))
+                };
             }
-            qids.push(builder_qid(w));
+            if let Err(err) = self.validate_walk_state(&builder).await {
+                let mapped = map_builder_walk_err(err);
+                return if idx == 0 {
+                    Err(mapped)
+                } else {
+                    Ok((qids, None))
+                };
+            }
+            cur_segs.push(w.clone());
+            qids.push(self.trail_qid(&cur_segs));
         }
 
         let last_qid = qids.last().copied().unwrap_or_else(|| self.qid());
@@ -529,7 +874,9 @@ impl Fid for SxBuilderFid {
             qids,
             Some(Arc::new(Self {
                 svc: Arc::clone(&self.svc),
-                state: Mutex::new(SxFidInner::Building(builder)),
+                pinned_over: self.pinned_over.clone(),
+                dir_prefix: self.dir_prefix.clone(),
+                segments: cur_segs,
                 uname: self.uname.clone(),
                 n_uname: self.n_uname,
                 qid: StdMutex::new(last_qid),
@@ -571,7 +918,8 @@ impl Fid for SxBuilderFid {
 
     async fn stat(&self) -> F9Result<Stat> {
         let now = now_epoch_sec();
-        Ok(make_stat("sx", self.qid(), 0o555, 0, true, now))
+        let name = self.segments.last().map_or("sx", String::as_str);
+        Ok(make_stat(name, self.qid(), 0o555, 0, true, now))
     }
 
     async fn wstat(&self, _changes: &StatChanges) -> F9Result<()> {
@@ -579,19 +927,31 @@ impl Fid for SxBuilderFid {
     }
 
     async fn readdir(&self) -> F9Result<Vec<Stat>> {
+        let state = self.rebuild_state(&self.segments)?;
+        let names = self.readdir_entries(&state).await;
         let now = now_epoch_sec();
-        Ok(vec![
-            make_stat("@@", builder_qid("@@"), 0o555, 0, true, now),
-            make_stat("@rule", builder_qid("@rule"), 0o555, 0, true, now),
-            make_stat("@over", builder_qid("@over"), 0o555, 0, true, now),
-            make_stat("@x", builder_qid("@x"), 0o555, 0, true, now),
-            make_stat("@y", builder_qid("@y"), 0o555, 0, true, now),
-        ])
+        let mut out = Vec::with_capacity(names.len());
+        let mut seen = BTreeSet::new();
+        for name in names {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let mut child_segs = self.segments.clone();
+            child_segs.push(name.clone());
+            let qid = self.trail_qid(&child_segs);
+            out.push(make_stat(&name, qid, 0o555, 0, true, now));
+        }
+        out.sort_by(|a, b| compare_paths(&a.name, &b.name));
+        Ok(out)
     }
 
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+pub(crate) fn is_sx_builder_fid(fid: &dyn Fid) -> bool {
+    fid.as_any().is::<SxBuilderFid>()
 }
 
 // ---------------------------------------------------------------------------
@@ -638,12 +998,22 @@ pub struct StructexTreeService {
     rule_path: Option<String>,
     program: RwLock<Arc<SpanProgram>>,
     portal_hub: Arc<PortalHub>,
+    qid_ns: String,
     event_log: Arc<EventLog>,
     index: Mutex<StructexIndex>,
     refresh_lock: Mutex<()>,
     dirty: AtomicBool,
     last_store_seq: AtomicU64,
     watcher_task: StdMutex<Option<JoinHandle<()>>>,
+    transient_files: Mutex<BTreeMap<String, TransientSxFile>>,
+}
+
+#[derive(Clone)]
+struct TransientSxFile {
+    bytes: Bytes,
+    mode: u32,
+    mtime: i64,
+    version: u64,
 }
 
 impl Drop for StructexTreeService {
@@ -667,6 +1037,7 @@ impl StructexTreeService {
         rule_path: Option<String>,
         program: Arc<SpanProgram>,
         portal_hub: Arc<PortalHub>,
+        qid_ns: String,
     ) -> Arc<Self> {
         let svc = Arc::new(Self {
             store: Arc::clone(store),
@@ -675,12 +1046,14 @@ impl StructexTreeService {
             rule_path,
             program: RwLock::new(program),
             portal_hub,
+            qid_ns,
             event_log: Arc::new(EventLog::new(16_384)),
             index: Mutex::new(StructexIndex::default()),
             refresh_lock: Mutex::new(()),
             dirty: AtomicBool::new(true),
             last_store_seq: AtomicU64::new(0),
             watcher_task: StdMutex::new(None),
+            transient_files: Mutex::new(BTreeMap::new()),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             let mut rx = store.subscribe_changes();
@@ -705,14 +1078,15 @@ impl StructexTreeService {
     }
 
     fn qid_dir(&self, path: &str, version: u64) -> Qid {
-        let _ = self;
-        Qid::dir(qid_path(SX_TREE_NS, &format!("dir:{path}")), low32(version))
+        Qid::dir(
+            qid_path(&self.qid_ns, &format!("dir:{path}")),
+            low32(version),
+        )
     }
 
     fn qid_file(&self, path: &str, version: u64) -> Qid {
-        let _ = self;
         Qid::file(
-            qid_path(SX_TREE_NS, &format!("file:{path}")),
+            qid_path(&self.qid_ns, &format!("file:{path}")),
             low32(version),
         )
     }
@@ -916,7 +1290,35 @@ impl StructexTreeService {
                 },
             );
         }
+        self.merge_transient_files(&mut out).await;
         Ok(out)
+    }
+
+    async fn merge_transient_files(&self, out: &mut BTreeMap<String, CachedProjNode>) {
+        let transients: Vec<(String, TransientSxFile)> = {
+            let guard = self.transient_files.lock().await;
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for (path, item) in transients {
+            if out.contains_key(&path) {
+                continue;
+            }
+            ensure_cached_dir_chain(out, rel_parent(&path), item.mtime, 0o755);
+            out.insert(
+                path.clone(),
+                CachedProjNode {
+                    path,
+                    is_dir: false,
+                    mode: item.mode & 0o777,
+                    mtime: item.mtime,
+                    version: item.version,
+                    b3: Some(b3_hash(&item.bytes)),
+                    size: u64::try_from(item.bytes.len()).unwrap_or(u64::MAX),
+                    rendered: Some(item.bytes),
+                    raw_source: None,
+                },
+            );
+        }
     }
 
     async fn read_projected_entry(&self, rel: &str) -> F9Result<CachedProjNode> {
@@ -985,84 +1387,111 @@ struct CollectedRawItem {
     bytes: Bytes,
 }
 
-async fn collect_service_tree(svc: &dyn Service) -> F9Result<Vec<CollectedRawItem>> {
-    let root = svc.attach("", "structex", None).await?;
-    let mut out = Vec::new();
-    let res = walk_collect_dir(&root, "", &mut out).await;
-    let _ = root.clunk().await;
-    res?;
-    Ok(out)
+async fn read_collected_file_bytes(dir_fid: &Arc<dyn Fid>, name: &str) -> Option<Bytes> {
+    let Ok((_, Some(file_fid))) = dir_fid.walk(&[name.to_owned()]).await else {
+        return None;
+    };
+    let read_res = async {
+        file_fid.open(OpenFlags::read_only()).await?;
+        let mut acc = Vec::new();
+        let mut off = 0_u64;
+        loop {
+            let chunk = file_fid.read(off, 262_144).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            off = off.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            acc.extend_from_slice(&chunk);
+        }
+        Ok::<Bytes, Error>(Bytes::from(acc))
+    }
+    .await;
+    let _ = file_fid.clunk().await;
+    read_res.ok()
 }
 
-async fn walk_collect_inner(
-    dir_fid: &Arc<dyn Fid>,
-    prefix: &str,
-    out: &mut Vec<CollectedRawItem>,
-) -> F9Result<()> {
-    let cloned = dir_fid.clone_fid().await?;
-    cloned.open(OpenFlags::read_only()).await?;
-    let entries = cloned.readdir().await;
-    let _ = cloned.clunk().await;
-    let stats = entries?;
-    for st in stats {
-        if st.name == ".fs" || st.name == "@sx" || st.name == "@q" {
+async fn collect_service_tree(svc: &dyn Service) -> F9Result<Vec<CollectedRawItem>> {
+    const MAX_COLLECT_DEPTH: usize = 32;
+    let root = svc.attach("", "structex", None).await?;
+    let root_qid = root.qid();
+    if !root_qid.qtype.is_dir() {
+        let _ = root.clunk().await;
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(
+        root,
+        String::new(),
+        0_usize,
+        BTreeSet::from([root_qid.path]),
+    )];
+    let mut first_err: Option<Error> = None;
+
+    while let Some((dir_fid, prefix, depth, ancestors)) = stack.pop() {
+        if first_err.is_some() {
+            let _ = dir_fid.clunk().await;
             continue;
         }
-        let rel = join_rel(prefix, &st.name);
-        let mtime = i64::try_from(st.mtime_sec).unwrap_or(0);
-        let version = u64::from(st.qid.version).max(1);
-        if st.qid.qtype.is_dir() {
-            out.push(CollectedRawItem {
-                path: rel.clone(),
-                is_dir: true,
-                mode: st.perm & 0o7777,
-                mtime,
-                version,
-                bytes: Bytes::new(),
-            });
-            if let Ok((_, Some(sub_fid))) = dir_fid.walk(&[st.name]).await {
-                let res = Box::pin(walk_collect_inner(&sub_fid, &rel, out)).await;
-                let _ = sub_fid.clunk().await;
-                res?;
-            }
-        } else if let Ok((_, Some(file_fid))) = dir_fid.walk(&[st.name]).await {
-            let read_res = async {
-                file_fid.open(OpenFlags::read_only()).await?;
-                let mut acc = Vec::new();
-                let mut off = 0_u64;
-                loop {
-                    let chunk = file_fid.read(off, 262_144).await?;
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    off = off.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                    acc.extend_from_slice(&chunk);
-                }
-                Ok::<Bytes, Error>(Bytes::from(acc))
+        let dir_res: F9Result<()> = async {
+            let cloned = dir_fid.clone_fid().await?;
+            let rd = async {
+                cloned.open(OpenFlags::read_only()).await?;
+                cloned.readdir().await
             }
             .await;
-            let _ = file_fid.clunk().await;
-            if let Ok(bytes) = read_res {
-                out.push(CollectedRawItem {
-                    path: rel,
-                    is_dir: false,
-                    mode: st.perm & 0o7777,
-                    mtime,
-                    version,
-                    bytes,
-                });
+            let _ = cloned.clunk().await;
+            for st in rd? {
+                if st.name == ".fs" || st.name.starts_with('@') {
+                    continue;
+                }
+                let rel = join_rel(&prefix, &st.name);
+                let mtime = i64::try_from(st.mtime_sec).unwrap_or(0);
+                let version = u64::from(st.qid.version).max(1);
+                if st.qid.qtype.is_dir() {
+                    out.push(CollectedRawItem {
+                        path: rel.clone(),
+                        is_dir: true,
+                        mode: st.perm & 0o7777,
+                        mtime,
+                        version,
+                        bytes: Bytes::new(),
+                    });
+                    if depth < MAX_COLLECT_DEPTH
+                        && !ancestors.contains(&st.qid.path)
+                        && let Ok((_, Some(sub))) = dir_fid.walk(&[st.name]).await
+                    {
+                        let sub_qpath = sub.qid().path;
+                        if ancestors.contains(&sub_qpath) {
+                            let _ = sub.clunk().await;
+                        } else {
+                            let mut next_anc = ancestors.clone();
+                            next_anc.insert(sub_qpath);
+                            stack.push((sub, rel, depth.saturating_add(1), next_anc));
+                        }
+                    }
+                } else if let Some(bytes) = read_collected_file_bytes(&dir_fid, &st.name).await {
+                    out.push(CollectedRawItem {
+                        path: rel,
+                        is_dir: false,
+                        mode: st.perm & 0o7777,
+                        mtime,
+                        version,
+                        bytes,
+                    });
+                }
             }
+            Ok(())
+        }
+        .await;
+        let _ = dir_fid.clunk().await;
+        if let Err(err) = dir_res {
+            first_err = Some(err);
         }
     }
-    Ok(())
-}
-
-async fn walk_collect_dir(
-    dir_fid: &Arc<dyn Fid>,
-    prefix: &str,
-    out: &mut Vec<CollectedRawItem>,
-) -> F9Result<()> {
-    walk_collect_inner(dir_fid, prefix, out).await
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 #[async_trait]
@@ -1278,6 +1707,19 @@ impl StructexTreeFid {
         let program = self.tree.current_program().await;
         let (base_raw, new_bytes) = open_snap;
 
+        {
+            let mut guard = self.tree.transient_files.lock().await;
+            if let Some(entry) = guard.get_mut(&path) {
+                entry.bytes = Bytes::from(new_bytes);
+                entry.mtime = now_epoch_sec_i64();
+                entry.version = entry.version.saturating_add(1);
+                drop(guard);
+                self.tree.dirty.store(true, Ordering::Release);
+                let _ = self.tree.ensure_index_fresh(true).await;
+                return Ok(());
+            }
+        }
+
         if program_has_subfile(&program)
             && let Some((parent_file, sub_rel)) = find_subfile_parent(&self.tree, &path).await
         {
@@ -1287,6 +1729,7 @@ impl StructexTreeFid {
                 .await?;
             self.tree.dirty.store(true, Ordering::Release);
             let _ = self.tree.ensure_index_fresh(true).await;
+            self.refresh_open_base_raw(&path).await;
             return Ok(());
         }
 
@@ -1300,7 +1743,83 @@ impl StructexTreeFid {
         }
         self.tree.dirty.store(true, Ordering::Release);
         let _ = self.tree.ensure_index_fresh(true).await;
+        self.refresh_open_base_raw(&path).await;
         Ok(())
+    }
+
+    async fn refresh_open_base_raw(&self, path: &str) {
+        if let Ok(node) = self.tree.read_projected_entry(path).await
+            && let Some(new_raw) = node.raw_source
+        {
+            let mut g = self.open.lock().await;
+            if let Some(ref mut st) = *g
+                && !st.dirty
+            {
+                st.base_raw = new_raw;
+            }
+        }
+    }
+
+    async fn rename_entry_path(&self, old_path: &str, new_path: &str) -> F9Result<()> {
+        if old_path == new_path {
+            return Ok(());
+        }
+        let transient_opt = self
+            .tree
+            .transient_files
+            .lock()
+            .await
+            .get(old_path)
+            .cloned();
+        if let Some(mut item) = transient_opt {
+            if is_projectable_text_path(new_path) {
+                let edited_text = String::from_utf8(item.bytes.to_vec())
+                    .map_err(|_| Error::invalid("invalid UTF-8 in inline rename"))?;
+                let program = self.tree.current_program().await;
+                if let Ok(existing) = self.tree.read_projected_entry(new_path).await {
+                    if existing.is_dir {
+                        return Err(Error::is_dir("cannot overwrite directory"));
+                    }
+                    let base_raw = existing.raw_source.unwrap_or_default();
+                    self.write_back_inline(new_path, &base_raw, &edited_text, &program)
+                        .await?;
+                } else {
+                    let new_leaf = new_path.rsplit('/').next().unwrap_or(new_path);
+                    create_empty_service_file(
+                        self.tree.over_service.as_ref(),
+                        rel_parent(new_path),
+                        new_leaf,
+                        item.mode,
+                        0,
+                    )
+                    .await?;
+                    self.tree.dirty.store(true, Ordering::Release);
+                    let _ = self.tree.ensure_index_fresh(true).await;
+                    if !edited_text.is_empty() {
+                        let base_raw = self
+                            .tree
+                            .read_projected_entry(new_path)
+                            .await
+                            .ok()
+                            .and_then(|n| n.raw_source)
+                            .unwrap_or_default();
+                        self.write_back_inline(new_path, &base_raw, &edited_text, &program)
+                            .await?;
+                    }
+                }
+                self.tree.transient_files.lock().await.remove(old_path);
+                return Ok(());
+            }
+            item.mtime = now_epoch_sec_i64();
+            item.version = item.version.saturating_add(1);
+            let mut guard = self.tree.transient_files.lock().await;
+            guard.remove(old_path);
+            guard.insert(new_path.to_owned(), item);
+            drop(guard);
+            return Ok(());
+        }
+        self.tree.transient_files.lock().await.remove(new_path);
+        rename_service_path(self.tree.over_service.as_ref(), old_path, new_path).await
     }
 
     async fn write_back_subfile(
@@ -1389,6 +1908,7 @@ impl StructexTreeFid {
             if !aligned.raw_edits.is_empty() || !self_patches.is_empty() {
                 let patch_dm = build_patch_datamap(&self_src, path, &self_patches)?;
                 let body_edits = to_unicode_body_edits(base_raw, &aligned.raw_edits);
+                let has_body_edits = !body_edits.is_empty();
                 ops.push(Op::Update(Update {
                     id: self_id,
                     patch: (!patch_dm.is_empty()).then_some(DataMap(patch_dm)),
@@ -1396,10 +1916,9 @@ impl StructexTreeFid {
                     add: None,
                     remove: None,
                     body: None,
-                    body_edits: (!body_edits.is_empty()).then_some(body_edits),
-                    body_base: None,
-                    body_base_text: (!aligned.raw_edits.is_empty())
-                        .then(|| Text::Inline(base_raw.to_owned())),
+                    body_edits: has_body_edits.then_some(body_edits),
+                    body_base: has_body_edits.then(|| B32(Hash::of(base_raw.as_bytes()).0)),
+                    body_base_text: has_body_edits.then(|| Text::Inline(base_raw.to_owned())),
                     base: None,
                     if_revision: Some(self_rev),
                     update_refs: None,
@@ -1563,14 +2082,27 @@ fn insert_nested_core(map: &mut CoreMap, tail: &[String], val: CoreValue) -> F9R
 }
 
 fn to_unicode_body_edits(base: &str, spans: &[SpanReplace]) -> Vec<BodyEdit> {
-    spans
+    let mut edits: Vec<BodyEdit> = spans
         .iter()
         .map(|rep| BodyEdit {
             start: byte_offset_to_scalar(base, rep.start),
             end: byte_offset_to_scalar(base, rep.end),
             insert: rep.replacement.clone(),
         })
-        .collect()
+        .collect();
+    edits.sort_by_key(|ed| (ed.start, ed.end));
+    let mut coalesced: Vec<BodyEdit> = Vec::with_capacity(edits.len());
+    for ed in edits {
+        if let Some(prev) = coalesced.last_mut()
+            && ed.start <= prev.end
+        {
+            prev.end = prev.end.max(ed.end);
+            prev.insert.push_str(&ed.insert);
+            continue;
+        }
+        coalesced.push(ed);
+    }
+    coalesced
 }
 
 fn byte_offset_to_scalar(s: &str, byte_off: usize) -> u64 {
@@ -1775,15 +2307,45 @@ impl Fid for StructexTreeFid {
             return Ok((qid, 0));
         }
 
-        create_empty_service_file(self.tree.over_service.as_ref(), &dir, name, perm).await?;
+        let next = join_rel(&dir, name);
+        let transient_ver = match create_empty_service_file(
+            self.tree.over_service.as_ref(),
+            &dir,
+            name,
+            perm,
+            dm_bits,
+        )
+        .await
+        {
+            Ok(()) => None,
+            Err(err) if err.is_declined() && !is_projectable_text_path(&next) => {
+                let mut guard = self.tree.transient_files.lock().await;
+                let prev_ver = guard.get(&next).map_or(0, |old| old.version);
+                let next_ver = prev_ver.saturating_add(1);
+                guard.insert(
+                    next.clone(),
+                    TransientSxFile {
+                        bytes: Bytes::new(),
+                        mode: perm & 0o777,
+                        mtime: now_epoch_sec_i64(),
+                        version: next_ver,
+                    },
+                );
+                drop(guard);
+                Some(next_ver)
+            }
+            Err(err) => return Err(err),
+        };
         self.tree.dirty.store(true, Ordering::Release);
         let _ = self.tree.ensure_index_fresh(true).await;
-        let next = join_rel(&dir, name);
-        let ver = self
-            .tree
-            .read_projected_entry(&next)
-            .await
-            .map_or(1, |n| n.version);
+        let ver = if let Some(v) = transient_ver {
+            v
+        } else {
+            self.tree
+                .read_projected_entry(&next)
+                .await
+                .map_or(1, |n| n.version)
+        };
         let qid = self.tree.qid_file(&next, ver);
         *self.path.lock().unwrap_or_else(PoisonError::into_inner) = next;
         self.is_dir.store(false, Ordering::Release);
@@ -1876,7 +2438,16 @@ impl Fid for StructexTreeFid {
     async fn remove(&self) -> F9Result<()> {
         let path = self.cur_path();
         *self.open.lock().await = None;
-        unlink_service_path(self.tree.over_service.as_ref(), &path).await?;
+        let removed_transient = self
+            .tree
+            .transient_files
+            .lock()
+            .await
+            .remove(&path)
+            .is_some();
+        if !removed_transient {
+            unlink_service_path(self.tree.over_service.as_ref(), &path).await?;
+        }
         self.tree.dirty.store(true, Ordering::Release);
         let _ = self.tree.ensure_index_fresh(true).await;
         Ok(())
@@ -1932,7 +2503,7 @@ impl Fid for StructexTreeFid {
         if let Some(ref new_name) = changes.name {
             let old_path = self.cur_path();
             let dst_path = join_rel(rel_parent(&old_path), new_name);
-            rename_service_path(self.tree.over_service.as_ref(), &old_path, &dst_path).await?;
+            self.rename_entry_path(&old_path, &dst_path).await?;
             *self.path.lock().unwrap_or_else(PoisonError::into_inner) = dst_path;
             self.tree.dirty.store(true, Ordering::Release);
             let _ = self.tree.ensure_index_fresh(true).await;
@@ -2003,7 +2574,16 @@ impl Fid for StructexTreeFid {
 
     async fn unlink_at(&self, name: &str, _is_dir: bool) -> F9Result<()> {
         let path = join_rel(&self.cur_path(), name);
-        unlink_service_path(self.tree.over_service.as_ref(), &path).await?;
+        let removed_transient = self
+            .tree
+            .transient_files
+            .lock()
+            .await
+            .remove(&path)
+            .is_some();
+        if !removed_transient {
+            unlink_service_path(self.tree.over_service.as_ref(), &path).await?;
+        }
         self.tree.dirty.store(true, Ordering::Release);
         let _ = self.tree.ensure_index_fresh(true).await;
         Ok(())
@@ -2018,7 +2598,7 @@ impl Fid for StructexTreeFid {
         }
         let old_path = join_rel(&self.cur_path(), old_name);
         let new_path = join_rel(&dst.cur_path(), new_name);
-        rename_service_path(self.tree.over_service.as_ref(), &old_path, &new_path).await?;
+        self.rename_entry_path(&old_path, &new_path).await?;
         self.tree.dirty.store(true, Ordering::Release);
         let _ = self.tree.ensure_index_fresh(true).await;
         Ok(())
@@ -2445,6 +3025,7 @@ async fn create_empty_service_file(
     dir: &str,
     name: &str,
     perm: u32,
+    dm_bits: u32,
 ) -> F9Result<()> {
     let root = svc.attach("", "structex", None).await?;
     let res = async {
@@ -2455,7 +3036,7 @@ async fn create_empty_service_file(
                     name,
                     OpenFlags::write_only().with_truncate(true),
                     perm,
-                    0,
+                    dm_bits,
                     None,
                 )
                 .await?;

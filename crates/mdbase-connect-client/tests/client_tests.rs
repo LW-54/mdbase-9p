@@ -739,7 +739,7 @@ async fn mock_update_preserves_yaml_comments_and_handles_body_edits_and_cas() {
                 end: 9,
                 insert: "Ω".to_owned(),
             }]),
-            body_base: None,
+            body_base: Some(sha256_hash("Hello αβγ world\n".as_bytes())),
             body_base_text: None,
             base: None,
             if_revision: Some(rev1),
@@ -762,4 +762,62 @@ async fn mock_update_preserves_yaml_comments_and_handles_body_edits_and_cas() {
     assert!(updated_doc.contains("pinned"), "{updated_doc}");
     assert!(!updated_doc.contains("urgent"), "{updated_doc}");
     assert_eq!(rec.body.as_deref().unwrap(), "Hello Ω world\n");
+}
+
+#[tokio::test]
+async fn mock_update_rejects_body_edits_without_body_base() {
+    use mdbase_connect_client::types::{BodyEdit, ReceiptState, Update};
+
+    let replica = MockReplica::new();
+    let client = replica.connect().await.unwrap();
+
+    let id = new_uuid_v7();
+    let initial = "---\ntitle: \"Alpha\"\n---\nHello world\n";
+    let r1 = submit_single_op(
+        &client,
+        Op::Create(Create {
+            id,
+            path: Some("notes/missing_base.md".to_owned()),
+            type_name: Some("note".to_owned()),
+            frontmatter: None,
+            body: None,
+            document: Some(Text::Inline(initial.to_owned())),
+        }),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let rev1 = r1.records.as_ref().unwrap()[0].revision;
+
+    let missing_base = submit_single_op(
+        &client,
+        Op::Update(Update {
+            id,
+            patch: None,
+            unset: None,
+            add: None,
+            remove: None,
+            body: None,
+            body_edits: Some(vec![BodyEdit {
+                start: 6,
+                end: 11,
+                insert: "earth".to_owned(),
+            }]),
+            body_base: None,
+            body_base_text: None,
+            base: None,
+            if_revision: Some(rev1),
+            update_refs: None,
+        }),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(missing_base.state, ReceiptState::Rejected);
+    assert_eq!(
+        missing_base.problem.as_ref().unwrap().code,
+        "invalid_request"
+    );
 }

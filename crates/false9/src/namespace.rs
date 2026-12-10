@@ -1046,28 +1046,43 @@ impl Fid for RootDirFid {
 
         for (name, layers) in self.ns.visible_child_mounts(&dir_path).await {
             seen.insert(name.clone());
+            let child_mount_path = join_ns_path(&dir_path, &name);
             let mut st = Stat::new(
                 name.clone(),
-                self.ns.synthetic_dir_qid(&join_ns_path(&dir_path, &name)),
+                self.ns.synthetic_dir_qid(&child_mount_path),
                 0o755,
                 0,
             );
-            if let Some(first) = layers.first()
-                && let Ok(attached) = first
-                    .service
-                    .attach(&first.aname, &self.uname, self.n_uname)
-                    .await
-            {
-                if let Ok(mut inner_st) = attached.stat().await {
-                    inner_st.name.clone_from(&name);
-                    if !first.create && !inner_st.qid.qtype.is_dir() {
-                        inner_st.perm &= !0o222;
+            if !self.ns.has_descendant_mount(&child_mount_path).await {
+                if layers.len() > 1
+                    && let Some(union) = self.ns.union_at(&child_mount_path).await
+                    && let Ok(u_fid) = union.root_fid(&self.uname, self.n_uname, None).await
+                {
+                    if let Ok(mut inner_st) = u_fid.stat().await {
+                        inner_st.name.clone_from(&name);
+                        st = inner_st;
+                    } else {
+                        st.qid = u_fid.qid();
                     }
-                    st = inner_st;
-                } else {
-                    st.qid = attached.qid();
+                    let _ = u_fid.clunk().await;
+                } else if let Some(first) = layers.first()
+                    && let Ok(attached) = first
+                        .service
+                        .attach(&first.aname, &self.uname, self.n_uname)
+                        .await
+                {
+                    if let Ok(mut inner_st) = attached.stat().await {
+                        inner_st.name.clone_from(&name);
+                        if !first.create && !inner_st.qid.qtype.is_dir() {
+                            inner_st.perm &= !0o222;
+                        }
+                        inner_st.qid = remap_mount_qid(&child_mount_path, inner_st.qid);
+                        st = inner_st;
+                    } else {
+                        st.qid = remap_mount_qid(&child_mount_path, attached.qid());
+                    }
+                    let _ = attached.clunk().await;
                 }
-                let _ = attached.clunk().await;
             }
             out.push(st);
         }
@@ -1266,7 +1281,7 @@ impl MountedSubtreeFid {
 #[async_trait]
 impl Fid for MountedSubtreeFid {
     fn qid(&self) -> Qid {
-        self.inner.qid()
+        remap_mount_qid(&self.mount_path, self.inner.qid())
     }
 
     async fn clone_fid(&self) -> Result<Arc<dyn Fid>> {
@@ -1355,6 +1370,10 @@ impl Fid for MountedSubtreeFid {
             }
         }
         let (qids, opt_fid) = self.inner.walk(wnames).await?;
+        let remapped: Vec<Qid> = qids
+            .into_iter()
+            .map(|q| remap_mount_qid(&self.mount_path, q))
+            .collect();
         let wrapped = opt_fid.map(|inner| {
             let fid: Arc<dyn Fid> = Arc::new(Self {
                 ns: Arc::clone(&self.ns),
@@ -1369,11 +1388,12 @@ impl Fid for MountedSubtreeFid {
             });
             fid
         });
-        Ok((qids, wrapped))
+        Ok((remapped, wrapped))
     }
 
     async fn open(&self, flags: OpenFlags) -> Result<(Qid, u32)> {
-        self.inner.open(flags).await
+        let (qid, iounit) = self.inner.open(flags).await?;
+        Ok((remap_mount_qid(&self.mount_path, qid), iounit))
     }
 
     async fn create(
@@ -1384,9 +1404,11 @@ impl Fid for MountedSubtreeFid {
         dm_bits: u32,
         extension: Option<&str>,
     ) -> Result<(Qid, u32)> {
-        self.inner
+        let (qid, iounit) = self
+            .inner
             .create(name, flags, perm, dm_bits, extension)
-            .await
+            .await?;
+        Ok((remap_mount_qid(&self.mount_path, qid), iounit))
     }
 
     async fn read(&self, offset: u64, count: u32) -> Result<Bytes> {
@@ -1407,6 +1429,7 @@ impl Fid for MountedSubtreeFid {
 
     async fn stat(&self) -> Result<Stat> {
         let mut st = self.inner.stat().await?;
+        st.qid = remap_mount_qid(&self.mount_path, st.qid);
         if self.depth == 0 && self.mount_path != "/" {
             st.name = self
                 .mount_path
@@ -1423,15 +1446,21 @@ impl Fid for MountedSubtreeFid {
     }
 
     async fn readdir(&self) -> Result<Vec<Stat>> {
-        self.inner.readdir().await
+        let mut stats = self.inner.readdir().await?;
+        for st in &mut stats {
+            st.qid = remap_mount_qid(&self.mount_path, st.qid);
+        }
+        Ok(stats)
     }
 
     async fn mkdir(&self, name: &str, perm: u32) -> Result<Qid> {
-        self.inner.mkdir(name, perm).await
+        let q = self.inner.mkdir(name, perm).await?;
+        Ok(remap_mount_qid(&self.mount_path, q))
     }
 
     async fn symlink(&self, name: &str, target: &str) -> Result<Qid> {
-        self.inner.symlink(name, target).await
+        let q = self.inner.symlink(name, target).await?;
+        Ok(remap_mount_qid(&self.mount_path, q))
     }
 
     async fn readlink(&self) -> Result<String> {
@@ -1460,6 +1489,18 @@ impl Fid for MountedSubtreeFid {
 
     fn as_any(&self) -> &dyn Any {
         self.inner.as_any()
+    }
+}
+
+fn remap_mount_qid(mount_path: &str, qid: Qid) -> Qid {
+    if mount_path == "/" {
+        qid
+    } else {
+        Qid {
+            qtype: qid.qtype,
+            version: qid.version,
+            path: qid_path(mount_path, &qid.path.to_string()),
+        }
     }
 }
 

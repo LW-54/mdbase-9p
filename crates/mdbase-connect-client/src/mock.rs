@@ -1507,6 +1507,7 @@ fn apply_update_op(
         doc.body(),
         u.body,
         u.body_edits.unwrap_or_default(),
+        u.body_base,
         u.body_base_text,
     )?;
     let new_doc = mdbn_core::writer::write(&doc, &changes, replacement_body.as_deref())
@@ -1617,13 +1618,44 @@ fn resolve_update_body(
     cur_body: &str,
     body: Option<Text>,
     body_edits: Vec<crate::types::BodyEdit>,
+    body_base: Option<B32>,
     body_base_text: Option<Text>,
 ) -> std::result::Result<Option<String>, Box<Problem>> {
+    if !body_edits.is_empty() && body.is_some() {
+        return Err(problem(
+            "invalid_request",
+            Recovery::FixRequest,
+            "`body_edits` cannot be combined with `body`",
+        ));
+    }
     if let Some(body_txt) = body {
         return Ok(Some(inline_text(body_txt)?));
     }
     if body_edits.is_empty() {
         return Ok(None);
+    }
+    let Some(base_hash) = body_base else {
+        return Err(problem(
+            "invalid_request",
+            Recovery::FixRequest,
+            "`body_edits` needs `body_base`",
+        ));
+    };
+    let mut prev_end = 0_u64;
+    let mut prev_insert: Option<u64> = None;
+    for e in &body_edits {
+        if e.start > e.end
+            || e.start < prev_end
+            || (e.start == e.end && prev_insert == Some(e.start))
+        {
+            return Err(problem(
+                "invalid_request",
+                Recovery::FixRequest,
+                "body edits are out of order or overlap",
+            ));
+        }
+        prev_end = e.end;
+        prev_insert = (e.start == e.end).then_some(e.start);
     }
     let core_edits: Vec<mdbn_core::merge::BodyEdit> = body_edits
         .into_iter()
@@ -1633,17 +1665,32 @@ fn resolve_update_body(
             insert: e.insert,
         })
         .collect();
-    let next_body = match body_base_text {
+    let base_owned = match body_base_text {
         Some(base_t) => {
             let base_str = inline_text(base_t)?;
-            mdbn_core::merge::apply_body_edits(
-                cur_body,
-                mdbn_core::merge::BodyBase::Text(&base_str),
-                &core_edits,
-            )
+            if sha256_hash(base_str.as_bytes()) != base_hash {
+                return Err(problem(
+                    "invalid_request",
+                    Recovery::FixRequest,
+                    "`body_base_text` does not match `body_base`",
+                ));
+            }
+            Some(base_str)
         }
-        None => mdbn_core::merge::apply_edits(cur_body, &core_edits),
-    }
+        None => (sha256_hash(cur_body.as_bytes()) == base_hash).then(|| cur_body.to_owned()),
+    };
+    let Some(base_str) = base_owned else {
+        return Err(problem(
+            "body_base_unavailable",
+            Recovery::ResolveConflict,
+            "concurrent_modification: body_base_unavailable",
+        ));
+    };
+    let next_body = mdbn_core::merge::apply_body_edits(
+        cur_body,
+        mdbn_core::merge::BodyBase::Text(&base_str),
+        &core_edits,
+    )
     .map_err(|err| problem(err.code, Recovery::ResolveConflict, err.reason))?;
     Ok(Some(next_body))
 }

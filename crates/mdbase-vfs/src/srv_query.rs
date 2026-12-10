@@ -29,12 +29,13 @@ use false9::dotfs::{
     IndexEntryType, b3_hash, compare_paths,
 };
 use false9::{
-    DMDIR, Error, Fid, Namespace, OpenFlags, Qid, Result as F9Result, Service, Stat, StatChanges,
-    StatFs, SubtreeService, is_valid_component, qid_path, validate_open_dir,
+    DMDIR, Errno, Error, Fid, Namespace, OpenFlags, Qid, Result as F9Result, Service, Stat,
+    StatChanges, StatFs, SubtreeService, is_valid_component, qid_path, validate_open_dir,
 };
 use mdbase_connect_client::types::{
     B16, B32, Create, DataMap, Op, Rename, Update, Value as WireValue, new_uuid_v7,
 };
+use mdbn_core::cel;
 use mdbn_core::doc::Document as CoreDocument;
 use mdbn_core::ids::RecordId as CoreRecordId;
 use mdbn_core::links::{record_links, resolve as resolve_link};
@@ -100,20 +101,16 @@ impl QueryService {
 
     /// Open a pre-scoped query builder fid entered via a walk-only `@q` portal.
     pub(crate) fn open_scoped_fid(self: &Arc<Self>, scope: &PortalScope) -> Arc<dyn Fid> {
-        let mut builder = QueryBuilderState {
-            pinned_over: Some(Arc::clone(&scope.over_service)),
-            ..QueryBuilderState::default()
-        };
-        if !scope.dir_prefix.is_empty() {
-            builder.in_folders.push(scope.dir_prefix.clone());
-            builder.trail.push(format!("@scope:{}", scope.dir_prefix));
-        }
+        let pinned_over = Some(Arc::clone(&scope.over_service));
+        let qid = query_builder_qid(true, &scope.dir_prefix, &[]);
         Arc::new(QueryBuilderFid {
             svc: Arc::clone(self),
-            state: builder,
+            pinned_over,
+            dir_prefix: scope.dir_prefix.clone(),
+            segments: Vec::new(),
             uname: "portal".to_owned(),
             n_uname: None,
-            qid: builder_qid("portal-root"),
+            qid,
         })
     }
 
@@ -139,7 +136,7 @@ impl QueryService {
         let ns_opt = self.ns.read().await.as_ref().and_then(Weak::upgrade);
         if let Some(ns) = ns_opt {
             let source_path = format!("/{joined}");
-            if let Ok(resolved) = ns.resolve_bind_source(&source_path).await {
+            if let Some(resolved) = crate::resolve_valid_over_target(&ns, &source_path).await {
                 return Ok(resolved);
             }
         }
@@ -183,12 +180,26 @@ impl QueryService {
                 builder.pinned_over.as_ref(),
             )
             .await?;
+        let over_root_qpath = match over_service.attach("", "qid-seed", None).await {
+            Ok(probe) => {
+                let qp = probe.qid().path;
+                let _ = probe.clunk().await;
+                qp
+            }
+            Err(_) => 0,
+        };
+        let qid_ns = format!(
+            "{QUERY_TREE_NS}:{over_root_qpath:016x}:{}:{}",
+            u8::from(pinned_key.is_some()),
+            trail_key.join("/")
+        );
         let spec = builder.into_spec();
         let tree = QueryTreeService::new(
             &self.store,
             over_service,
             spec,
             Arc::clone(&self.portal_hub),
+            qid_ns,
         );
         tree.ensure_fresh(false).await?;
         let out_tree = {
@@ -224,10 +235,12 @@ impl Service for QueryService {
                 portal_hub: Arc::clone(&self.portal_hub),
                 sealed_cache: Arc::clone(&self.sealed_cache),
             }),
-            state: QueryBuilderState::default(),
+            pinned_over: None,
+            dir_prefix: String::new(),
+            segments: Vec::new(),
             uname: uname.to_owned(),
             n_uname,
-            qid: builder_qid("root"),
+            qid: query_builder_qid(false, "", &[]),
         });
         let trimmed = aname.trim().trim_matches('/');
         if trimmed.is_empty() {
@@ -401,28 +414,64 @@ impl QueryBuilderState {
     }
 
     fn apply_arg(&mut self, active: PartialQueryOp, raw: &str, decoded: &str) -> F9Result<()> {
+        if raw.starts_with('.') {
+            return Err(Error::invalid(format!(
+                "invalid query argument segment `{raw}`"
+            )));
+        }
         match active {
             PartialQueryOp::Over => {
+                if raw.starts_with('.') {
+                    return Err(Error::invalid(format!("invalid @over segment `{raw}`")));
+                }
                 if let Some(ref mut segs) = self.over_segments {
                     segs.push(raw.to_owned());
                 }
                 self.active_op = Some(PartialQueryOp::Over);
             }
             PartialQueryOp::In => {
+                if raw.starts_with('.') {
+                    return Err(Error::invalid(format!("invalid @in segment `{raw}`")));
+                }
                 self.in_acc.push(decoded.to_owned());
                 self.active_op = Some(PartialQueryOp::In);
             }
-            PartialQueryOp::Type => self.types.push(decoded.to_owned()),
+            PartialQueryOp::Type => {
+                if raw.starts_with('.') || decoded.trim().is_empty() {
+                    return Err(Error::invalid(format!("invalid @type `{decoded}`")));
+                }
+                self.types.push(decoded.to_owned());
+            }
             PartialQueryOp::ByField => {
+                if parse_field_ref(decoded).is_none() {
+                    return Err(Error::invalid(format!("invalid @by field `{decoded}`")));
+                }
                 self.active_op = Some(PartialQueryOp::ByValue(decoded.to_owned()));
             }
             PartialQueryOp::ByValue(field) => {
+                if raw.starts_with('.') {
+                    return Err(Error::invalid(format!("invalid @by value segment `{raw}`")));
+                }
                 let lit = cel_literal_from_arg(decoded);
                 self.where_terms.push(format!("{field} == {lit}"));
             }
-            PartialQueryOp::Where => self.where_terms.push(decoded.to_owned()),
-            PartialQueryOp::Links => self.links_queries.push(decoded.to_owned()),
-            PartialQueryOp::Backlinks => self.backlinks_targets.push(decoded.to_owned()),
+            PartialQueryOp::Where => {
+                let _ = cel::compile(decoded.trim())
+                    .map_err(|e| Error::invalid(format!("invalid @where CEL `{decoded}`: {e}")))?;
+                self.where_terms.push(decoded.to_owned());
+            }
+            PartialQueryOp::Links => {
+                if raw.starts_with('.') || decoded.trim().is_empty() {
+                    return Err(Error::invalid(format!("invalid link target `{decoded}`")));
+                }
+                self.links_queries.push(decoded.to_owned());
+            }
+            PartialQueryOp::Backlinks => {
+                if raw.starts_with('.') || decoded.trim().is_empty() {
+                    return Err(Error::invalid(format!("invalid link target `{decoded}`")));
+                }
+                self.backlinks_targets.push(decoded.to_owned());
+            }
             PartialQueryOp::Order => self.orders.push(parse_order_arg(decoded)?),
             PartialQueryOp::Group => {
                 let term = parse_order_arg(decoded)?;
@@ -553,9 +602,11 @@ fn parse_select_arg(spec: &str) -> F9Result<Vec<Selection>> {
         if let Some((name, expr)) = trimmed.split_once('=') {
             let clean_name = name.trim();
             let clean_expr = expr.trim();
-            if clean_name.is_empty() || clean_expr.is_empty() {
+            if clean_name.is_empty() || clean_name.starts_with('.') || clean_expr.is_empty() {
                 return Err(Error::invalid(format!("invalid @select `{trimmed}`")));
             }
+            let _ = cel::compile(clean_expr)
+                .map_err(|e| Error::invalid(format!("invalid @select CEL `{clean_expr}`: {e}")))?;
             out.push(Selection::Expr {
                 name: clean_name.to_owned(),
                 expr: clean_expr.to_owned(),
@@ -567,19 +618,449 @@ fn parse_select_arg(spec: &str) -> F9Result<Vec<Selection>> {
             out.push(Selection::Field(f));
         }
     }
+    if out.is_empty() {
+        return Err(Error::invalid("empty @select"));
+    }
     Ok(out)
+}
+
+const QUERY_ROOT_OPS: &[&str] = &[
+    "@@",
+    "@backlinks",
+    "@by",
+    "@flat",
+    "@group",
+    "@in",
+    "@limit",
+    "@links",
+    "@offset",
+    "@order",
+    "@over",
+    "@rank",
+    "@select",
+    "@type",
+    "@where",
+];
+
+fn encode_query_component(s: &str) -> String {
+    if s == "." {
+        return "%2E".to_owned();
+    }
+    if s == ".." {
+        return "%2E%2E".to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if out.is_empty() && ch == '.' {
+            out.push_str("%2E");
+            continue;
+        }
+        let cp = u32::from(ch);
+        if matches!(ch, '/' | '%' | '@' | '\0') || cp < 0x20 || cp == 0x7F {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{cp:02X}");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn query_builder_qid(pinned: bool, dir_prefix: &str, segs: &[String]) -> Qid {
+    let mut key = if pinned {
+        format!("portal:{dir_prefix}")
+    } else {
+        "root".to_owned()
+    };
+    for seg in segs {
+        key.push('/');
+        key.push_str(seg);
+    }
+    Qid::dir(qid_path(QUERY_BUILD_NS, &key), 1)
+}
+
+fn map_builder_walk_err(err: Error) -> Error {
+    if err.errno == Errno::Einval {
+        Error::not_found(err.message)
+    } else {
+        err
+    }
 }
 
 struct QueryBuilderFid {
     svc: Arc<QueryService>,
-    state: QueryBuilderState,
+    pinned_over: Option<Arc<dyn Service>>,
+    dir_prefix: String,
+    segments: Vec<String>,
     uname: String,
     n_uname: Option<u32>,
     qid: Qid,
 }
 
-fn builder_qid(tag: &str) -> Qid {
-    Qid::dir(qid_path(QUERY_BUILD_NS, tag), 1)
+impl QueryBuilderFid {
+    fn trail_qid(&self, segs: &[String]) -> Qid {
+        query_builder_qid(self.pinned_over.is_some(), &self.dir_prefix, segs)
+    }
+
+    fn rebuild_state(&self, segs: &[String]) -> F9Result<QueryBuilderState> {
+        let mut st = QueryBuilderState {
+            pinned_over: self.pinned_over.clone(),
+            ..QueryBuilderState::default()
+        };
+        if !self.dir_prefix.is_empty() {
+            st.in_folders.push(self.dir_prefix.clone());
+            st.trail.push(format!("@scope:{}", self.dir_prefix));
+        }
+        for seg in segs {
+            st.push_segment(seg)?;
+        }
+        Ok(st)
+    }
+
+    async fn collect_type_suggestions(&self) -> Vec<String> {
+        let types: BTreeSet<String> = self
+            .svc
+            .store
+            .with_state(|st| {
+                let mut set = BTreeSet::new();
+                let cat = st.mem_state.catalog();
+                for t in cat.types() {
+                    if !t.name.is_empty() {
+                        set.insert(t.name.clone());
+                    }
+                }
+                for id in st.mem_state.record_ids() {
+                    if let Some(rec) = st.mem_state.record(&id) {
+                        let doc = CoreDocument::parse_at(&rec.path, &*rec.source);
+                        for t in cat.membership(&rec.path, doc.frontmatter()).types {
+                            if !t.is_empty() {
+                                set.insert(t);
+                            }
+                        }
+                    }
+                }
+                set
+            })
+            .await;
+        types
+            .into_iter()
+            .take(64)
+            .map(|t| encode_query_component(&t))
+            .collect()
+    }
+
+    async fn collect_field_suggestions(&self, op: &PartialQueryOp) -> Vec<String> {
+        let include_file_meta = matches!(op, PartialQueryOp::Order | PartialQueryOp::Select);
+        let allow_group_file = matches!(op, PartialQueryOp::Group);
+        let raw_fields: BTreeSet<String> = self
+            .svc
+            .store
+            .with_state(|st| {
+                let mut set = BTreeSet::new();
+                let cat = st.mem_state.catalog();
+                for td in cat.types() {
+                    let schema_val = td.schema_value();
+                    if let Some(props) = schema_val.get("properties").and_then(|v| v.as_map()) {
+                        for (k, _) in props.iter() {
+                            set.insert(k.to_owned());
+                        }
+                    }
+                    for (k, _) in td.read_defaults.iter() {
+                        set.insert(k.to_owned());
+                    }
+                    for k in td.link_fields.keys() {
+                        set.insert(k.clone());
+                    }
+                }
+                for id in st.mem_state.record_ids() {
+                    if let Some(rec) = st.mem_state.record(&id) {
+                        let doc = CoreDocument::parse_at(&rec.path, &*rec.source);
+                        for (k, _) in doc.frontmatter().iter() {
+                            set.insert(k.to_owned());
+                        }
+                    }
+                }
+                set
+            })
+            .await;
+        let mut out = BTreeSet::new();
+        for f in raw_fields {
+            if !f.is_empty() && parse_field_ref(&f).is_some() {
+                out.insert(f);
+            }
+        }
+        if include_file_meta || allow_group_file {
+            out.insert("file.folder".to_owned());
+            out.insert("file.ext".to_owned());
+            out.insert("file.name".to_owned());
+        }
+        if include_file_meta {
+            out.insert("file.mtime".to_owned());
+        }
+        out.into_iter()
+            .take(64)
+            .map(|s| encode_query_component(&s))
+            .collect()
+    }
+
+    async fn collect_by_value_suggestions(&self, field: &str) -> Vec<String> {
+        let field_owned = field.to_owned();
+        let vals: BTreeSet<String> = self
+            .svc
+            .store
+            .with_state(move |st| {
+                let mut set = BTreeSet::new();
+                let cat = st.mem_state.catalog();
+                let path_parts: Vec<String> =
+                    field_owned.split('.').map(ToOwned::to_owned).collect();
+                for id in st.mem_state.record_ids() {
+                    let Some(rec) = st.mem_state.record(&id) else {
+                        continue;
+                    };
+                    let doc = CoreDocument::parse_at(&rec.path, &*rec.source);
+                    let types = cat.membership(&rec.path, doc.frontmatter()).types;
+                    let raw = cat.record_values(&rec.path, &types, doc.frontmatter());
+                    let eff = cat.effective_frontmatter(&types, &raw);
+                    if let Some(val) = lookup_nested_core_opt(&eff, &path_parts)
+                        && let Some(s) = scalar_suggestion_string(val)
+                    {
+                        set.insert(s);
+                    }
+                }
+                set
+            })
+            .await;
+        vals.into_iter()
+            .take(64)
+            .map(|v| encode_query_component(&v))
+            .collect()
+    }
+
+    async fn collect_folder_suggestions(&self, prefix_segs: &[String]) -> Vec<String> {
+        let prefix = if prefix_segs.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", prefix_segs.join("/"))
+        };
+        let dirs: BTreeSet<String> = self
+            .svc
+            .store
+            .with_state(move |st| {
+                let mut set = BTreeSet::new();
+                for p in st.entries.keys() {
+                    if let Some(rest) = p.strip_prefix(&prefix)
+                        && let Some((seg, _)) = rest.split_once('/')
+                        && !seg.is_empty()
+                    {
+                        set.insert(seg.to_owned());
+                    }
+                }
+                for vdir in &st.virtual_dirs {
+                    if let Some(rest) = vdir.strip_prefix(&prefix)
+                        && !rest.is_empty()
+                    {
+                        let seg = rest.split('/').next().unwrap_or(rest);
+                        if !seg.is_empty() {
+                            set.insert(seg.to_owned());
+                        }
+                    }
+                }
+                set
+            })
+            .await;
+        dirs.into_iter()
+            .take(64)
+            .map(|d| encode_query_component(&d))
+            .collect()
+    }
+
+    async fn collect_over_suggestions(&self, over_segs: &[String]) -> (Vec<String>, bool) {
+        let mut suggestions = BTreeSet::new();
+        let mut can_finish = false;
+        let ns_opt = self.svc.ns.read().await.as_ref().and_then(Weak::upgrade);
+        let cur_prefix = if over_segs.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", over_segs.join("/"))
+        };
+        let child_prefix = if over_segs.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{cur_prefix}/")
+        };
+
+        if let Some(ns) = ns_opt {
+            for mount in ns.snapshot_mounts().await {
+                if crate::resolve_valid_over_target(&ns, &mount.target)
+                    .await
+                    .is_none()
+                {
+                    continue;
+                }
+                if let Some(rest) = mount.target.strip_prefix(&child_prefix)
+                    && !rest.is_empty()
+                    && let Some(seg) = rest.split('/').next()
+                    && !seg.is_empty()
+                {
+                    suggestions.insert(seg.to_owned());
+                }
+            }
+            if !over_segs.is_empty()
+                && let Some(resolved) = crate::resolve_valid_over_target(&ns, &cur_prefix).await
+            {
+                can_finish = true;
+                if let Ok(root) = resolved.attach("", "query-ls", None).await {
+                    if root.open(OpenFlags::read_only()).await.is_ok()
+                        && let Ok(entries) = root.readdir().await
+                    {
+                        for st in entries {
+                            if st.qid.qtype.is_dir()
+                                && st.name != ".fs"
+                                && !st.name.starts_with('@')
+                            {
+                                suggestions.insert(st.name);
+                            }
+                        }
+                    }
+                    let _ = root.clunk().await;
+                }
+            }
+            return (suggestions.into_iter().collect(), can_finish);
+        }
+
+        match over_segs {
+            [] => {
+                suggestions.insert("n".to_owned());
+                suggestions.insert("raw".to_owned());
+            }
+            [a] if a == "n" => {
+                suggestions.insert("mdbase".to_owned());
+            }
+            [a, b] if a == "n" && b == "mdbase" => {
+                suggestions.insert("records".to_owned());
+                suggestions.insert("files".to_owned());
+                suggestions.insert("resources".to_owned());
+            }
+            [a, b, c] if a == "n" && b == "mdbase" && c == "records" => {
+                suggestions.insert("body".to_owned());
+                suggestions.insert("source".to_owned());
+                suggestions.insert("frontmatter".to_owned());
+            }
+            _ => {
+                can_finish = true;
+            }
+        }
+        (suggestions.into_iter().collect(), can_finish)
+    }
+
+    async fn collect_record_path_suggestions(&self) -> Vec<String> {
+        let paths: Vec<String> = self
+            .svc
+            .store
+            .with_state(|st| {
+                st.entries
+                    .iter()
+                    .filter(|(_, e)| matches!(e.kind, RawEntryKind::Record { .. }))
+                    .map(|(p, _)| p.clone())
+                    .take(64)
+                    .collect()
+            })
+            .await;
+        paths
+            .into_iter()
+            .map(|p| encode_query_component(&p))
+            .collect()
+    }
+
+    async fn readdir_entries(&self, state: &QueryBuilderState) -> Vec<String> {
+        match &state.active_op {
+            None => QUERY_ROOT_OPS.iter().map(|s| (*s).to_owned()).collect(),
+            Some(PartialQueryOp::Type) => self.collect_type_suggestions().await,
+            Some(
+                op @ (PartialQueryOp::ByField
+                | PartialQueryOp::Group
+                | PartialQueryOp::Order
+                | PartialQueryOp::Select),
+            ) => self.collect_field_suggestions(op).await,
+            Some(PartialQueryOp::ByValue(field)) => self.collect_by_value_suggestions(field).await,
+            Some(PartialQueryOp::In) => {
+                let mut entries = self.collect_folder_suggestions(&state.in_acc).await;
+                if !state.in_acc.is_empty() {
+                    entries.extend(QUERY_ROOT_OPS.iter().map(|s| (*s).to_owned()));
+                }
+                entries
+            }
+            Some(PartialQueryOp::Over) => {
+                let over_segs = state.over_segments.as_deref().unwrap_or(&[]);
+                let (mut entries, can_finish) = self.collect_over_suggestions(over_segs).await;
+                if can_finish {
+                    entries.extend(QUERY_ROOT_OPS.iter().map(|s| (*s).to_owned()));
+                }
+                entries
+            }
+            Some(PartialQueryOp::Links | PartialQueryOp::Backlinks) => {
+                self.collect_record_path_suggestions().await
+            }
+            Some(PartialQueryOp::Limit) => {
+                vec![
+                    "10".to_owned(),
+                    "25".to_owned(),
+                    "50".to_owned(),
+                    "100".to_owned(),
+                ]
+            }
+            Some(PartialQueryOp::Offset) => {
+                vec![
+                    "0".to_owned(),
+                    "10".to_owned(),
+                    "25".to_owned(),
+                    "50".to_owned(),
+                ]
+            }
+            Some(PartialQueryOp::Where) => Vec::new(),
+        }
+    }
+
+    async fn validate_walk_state(&self, state: &QueryBuilderState) -> F9Result<()> {
+        if matches!(state.active_op, Some(PartialQueryOp::Over))
+            && let Some(ref over_segs) = state.over_segments
+            && !over_segs.is_empty()
+        {
+            let (suggestions, can_finish) = self.collect_over_suggestions(over_segs).await;
+            if !can_finish && suggestions.is_empty() {
+                return Err(Error::not_found(format!(
+                    "no @over target at /{}",
+                    over_segs.join("/")
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scalar_suggestion_string(val: &CoreValue) -> Option<String> {
+    match val {
+        CoreValue::Null => Some("null".to_owned()),
+        CoreValue::Bool(b) => Some(b.to_string()),
+        CoreValue::Int(i) => Some(i.to_string()),
+        CoreValue::Float(f) => Some(f.to_string()),
+        CoreValue::Text(s) if !s.is_empty() && s.len() <= 80 && !s.contains('\n') => {
+            Some(s.clone())
+        }
+        _ => None,
+    }
+}
+
+fn lookup_nested_core_opt<'a>(map: &'a CoreMap, path: &[String]) -> Option<&'a CoreValue> {
+    let (head, tail) = path.split_first()?;
+    let mut cur = map.get(head)?;
+    for seg in tail {
+        cur = match cur {
+            CoreValue::Map(sub) => sub.get(seg)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
 }
 
 #[async_trait]
@@ -591,7 +1072,9 @@ impl Fid for QueryBuilderFid {
     async fn clone_fid(&self) -> F9Result<Arc<dyn Fid>> {
         Ok(Arc::new(Self {
             svc: Arc::clone(&self.svc),
-            state: self.state.clone(),
+            pinned_over: self.pinned_over.clone(),
+            dir_prefix: self.dir_prefix.clone(),
+            segments: self.segments.clone(),
             uname: self.uname.clone(),
             n_uname: self.n_uname,
             qid: self.qid,
@@ -602,16 +1085,43 @@ impl Fid for QueryBuilderFid {
         if wnames.is_empty() {
             return Ok((Vec::new(), Some(self.clone_fid().await?)));
         }
-        let mut next = self.state.clone();
+        let mut cur_segs = self.segments.clone();
+        let mut next = self
+            .rebuild_state(&cur_segs)
+            .map_err(map_builder_walk_err)?;
         let mut qids = Vec::with_capacity(wnames.len());
         for (idx, w) in wnames.iter().enumerate() {
+            if w == "." {
+                qids.push(self.trail_qid(&cur_segs));
+                continue;
+            }
+            if w == ".." {
+                let _ = cur_segs.pop();
+                next = self
+                    .rebuild_state(&cur_segs)
+                    .map_err(map_builder_walk_err)?;
+                qids.push(self.trail_qid(&cur_segs));
+                continue;
+            }
             if w == "@@" {
                 if let Err(err) = next.finish_active() {
-                    return if idx == 0 { Err(err) } else { Ok((qids, None)) };
+                    let mapped = map_builder_walk_err(err);
+                    return if idx == 0 {
+                        Err(mapped)
+                    } else {
+                        Ok((qids, None))
+                    };
                 }
                 let sealed = match self.svc.seal_tree(next).await {
                     Ok(s) => s,
-                    Err(err) => return if idx == 0 { Err(err) } else { Ok((qids, None)) },
+                    Err(err) => {
+                        let mapped = map_builder_walk_err(err);
+                        return if idx == 0 {
+                            Err(mapped)
+                        } else {
+                            Ok((qids, None))
+                        };
+                    }
                 };
                 let sealed_root = match sealed.attach("", &self.uname, self.n_uname).await {
                     Ok(f) => f,
@@ -631,9 +1141,23 @@ impl Fid for QueryBuilderFid {
                 return Ok((qids, dest));
             }
             if let Err(err) = next.push_segment(w) {
-                return if idx == 0 { Err(err) } else { Ok((qids, None)) };
+                let mapped = map_builder_walk_err(err);
+                return if idx == 0 {
+                    Err(mapped)
+                } else {
+                    Ok((qids, None))
+                };
             }
-            qids.push(builder_qid(w));
+            if let Err(err) = self.validate_walk_state(&next).await {
+                let mapped = map_builder_walk_err(err);
+                return if idx == 0 {
+                    Err(mapped)
+                } else {
+                    Ok((qids, None))
+                };
+            }
+            cur_segs.push(w.clone());
+            qids.push(self.trail_qid(&cur_segs));
         }
 
         let last = qids.last().copied().unwrap_or(self.qid);
@@ -641,7 +1165,9 @@ impl Fid for QueryBuilderFid {
             qids,
             Some(Arc::new(Self {
                 svc: Arc::clone(&self.svc),
-                state: next,
+                pinned_over: self.pinned_over.clone(),
+                dir_prefix: self.dir_prefix.clone(),
+                segments: cur_segs,
                 uname: self.uname.clone(),
                 n_uname: self.n_uname,
                 qid: last,
@@ -682,7 +1208,8 @@ impl Fid for QueryBuilderFid {
     }
 
     async fn stat(&self) -> F9Result<Stat> {
-        Ok(make_stat("q", self.qid, 0o555, 0, true, now_epoch_sec()))
+        let name = self.segments.last().map_or("q", String::as_str);
+        Ok(make_stat(name, self.qid, 0o555, 0, true, now_epoch_sec()))
     }
 
     async fn wstat(&self, _changes: &StatChanges) -> F9Result<()> {
@@ -690,21 +1217,31 @@ impl Fid for QueryBuilderFid {
     }
 
     async fn readdir(&self) -> F9Result<Vec<Stat>> {
+        let state = self.rebuild_state(&self.segments)?;
+        let names = self.readdir_entries(&state).await;
         let now = now_epoch_sec();
-        Ok(vec![
-            make_stat("@@", builder_qid("@@"), 0o555, 0, true, now),
-            make_stat("@over", builder_qid("@over"), 0o555, 0, true, now),
-            make_stat("@type", builder_qid("@type"), 0o555, 0, true, now),
-            make_stat("@by", builder_qid("@by"), 0o555, 0, true, now),
-            make_stat("@where", builder_qid("@where"), 0o555, 0, true, now),
-            make_stat("@order", builder_qid("@order"), 0o555, 0, true, now),
-            make_stat("@group", builder_qid("@group"), 0o555, 0, true, now),
-        ])
+        let mut out = Vec::with_capacity(names.len());
+        let mut seen = BTreeSet::new();
+        for name in names {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let mut child_segs = self.segments.clone();
+            child_segs.push(name.clone());
+            let qid = self.trail_qid(&child_segs);
+            out.push(make_stat(&name, qid, 0o555, 0, true, now));
+        }
+        out.sort_by(|a, b| compare_paths(&a.name, &b.name));
+        Ok(out)
     }
 
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+pub(crate) fn is_query_builder_fid(fid: &dyn Fid) -> bool {
+    fid.as_any().is::<QueryBuilderFid>()
 }
 
 // ---------------------------------------------------------------------------
@@ -800,6 +1337,7 @@ struct QueryTreeService {
     over_service: Arc<dyn Service>,
     spec: QuerySpec,
     portal_hub: Arc<PortalHub>,
+    qid_ns: String,
     event_log: Arc<EventLog>,
     snapshot: Mutex<QuerySnapshot>,
     refresh_lock: Mutex<()>,
@@ -827,12 +1365,14 @@ impl QueryTreeService {
         over_service: Arc<dyn Service>,
         spec: QuerySpec,
         portal_hub: Arc<PortalHub>,
+        qid_ns: String,
     ) -> Arc<Self> {
         let svc = Arc::new(Self {
             store: Arc::clone(store),
             over_service,
             spec,
             portal_hub,
+            qid_ns,
             event_log: Arc::new(EventLog::new(16_384)),
             snapshot: Mutex::new(QuerySnapshot::default()),
             refresh_lock: Mutex::new(()),
@@ -867,9 +1407,8 @@ impl QueryTreeService {
     }
 
     fn qid_for(&self, rel: &str, is_dir: bool, ver: u64) -> Qid {
-        let _ = self;
         let path = qid_path(
-            QUERY_TREE_NS,
+            &self.qid_ns,
             &format!("{}:{rel}", if is_dir { "d" } else { "f" }),
         );
         if is_dir {
@@ -2063,7 +2602,7 @@ pub(crate) async fn move_record_across_groups(
             from: rec_path.to_owned(),
             to: new_rec_path,
             update_refs: true,
-            if_revision: Some(rev),
+            if_revision: ops.is_empty().then_some(rev),
         }));
     }
     if !ops.is_empty() {
@@ -3112,48 +3651,71 @@ async fn rename_on_service(svc: &dyn Service, old_path: &str, new_path: &str) ->
 }
 
 async fn collect_service_sizes(svc: &dyn Service) -> F9Result<BTreeMap<String, (u64, i64)>> {
+    const MAX_COLLECT_DEPTH: usize = 32;
     let root = svc.attach("", "query", None).await?;
+    let root_qid = root.qid();
+    if !root_qid.qtype.is_dir() {
+        let _ = root.clunk().await;
+        return Ok(BTreeMap::new());
+    }
     let mut out = BTreeMap::new();
-    let res = walk_collect_sizes(&root, "", &mut out).await;
-    let _ = root.clunk().await;
-    res?;
-    Ok(out)
-}
+    let mut stack = vec![(
+        root,
+        String::new(),
+        0_usize,
+        BTreeSet::from([root_qid.path]),
+    )];
+    let mut first_err: Option<Error> = None;
 
-async fn walk_collect_sizes_inner(
-    dir_fid: &Arc<dyn Fid>,
-    prefix: &str,
-    out: &mut BTreeMap<String, (u64, i64)>,
-) -> F9Result<()> {
-    let cloned = dir_fid.clone_fid().await?;
-    cloned.open(OpenFlags::read_only()).await?;
-    let entries = cloned.readdir().await;
-    let _ = cloned.clunk().await;
-    for st in entries? {
-        if st.name == ".fs" || st.name == "@sx" || st.name == "@q" {
+    while let Some((dir_fid, prefix, depth, ancestors)) = stack.pop() {
+        if first_err.is_some() {
+            let _ = dir_fid.clunk().await;
             continue;
         }
-        let rel = join_rel(prefix, &st.name);
-        if st.qid.qtype.is_dir() {
-            if let Ok((_, Some(sub))) = dir_fid.walk(&[st.name]).await {
-                let res = Box::pin(walk_collect_sizes_inner(&sub, &rel, out)).await;
-                let _ = sub.clunk().await;
-                res?;
+        let dir_res: F9Result<()> = async {
+            let cloned = dir_fid.clone_fid().await?;
+            let rd = async {
+                cloned.open(OpenFlags::read_only()).await?;
+                cloned.readdir().await
             }
-        } else {
-            let mtime = i64::try_from(st.mtime_sec).unwrap_or(0);
-            out.insert(rel, (st.size, mtime));
+            .await;
+            let _ = cloned.clunk().await;
+            for st in rd? {
+                if st.name == ".fs" || st.name.starts_with('@') {
+                    continue;
+                }
+                let rel = join_rel(&prefix, &st.name);
+                if st.qid.qtype.is_dir() {
+                    if depth < MAX_COLLECT_DEPTH
+                        && !ancestors.contains(&st.qid.path)
+                        && let Ok((_, Some(sub))) = dir_fid.walk(&[st.name]).await
+                    {
+                        let sub_qpath = sub.qid().path;
+                        if ancestors.contains(&sub_qpath) {
+                            let _ = sub.clunk().await;
+                        } else {
+                            let mut next_anc = ancestors.clone();
+                            next_anc.insert(sub_qpath);
+                            stack.push((sub, rel, depth.saturating_add(1), next_anc));
+                        }
+                    }
+                } else {
+                    let mtime = i64::try_from(st.mtime_sec).unwrap_or(0);
+                    out.insert(rel, (st.size, mtime));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        let _ = dir_fid.clunk().await;
+        if let Err(err) = dir_res {
+            first_err = Some(err);
         }
     }
-    Ok(())
-}
-
-async fn walk_collect_sizes(
-    dir_fid: &Arc<dyn Fid>,
-    prefix: &str,
-    out: &mut BTreeMap<String, (u64, i64)>,
-) -> F9Result<()> {
-    walk_collect_sizes_inner(dir_fid, prefix, out).await
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 fn slice_bytes(buf: &[u8], offset: u64, count: u32) -> Bytes {

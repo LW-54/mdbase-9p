@@ -15,6 +15,8 @@ use crate::types::{OpenFlags, Qid, Stat, StatChanges, is_valid_component, qid_pa
 const MAX_INCLUDE_DEPTH: usize = 16;
 const SRV_NS_ID: &str = "false9-srv";
 const CTL_NS_ID: &str = "false9-ctl";
+const CTL_HELP_BANNER: &[u8] =
+    b"ctl: write namespace(6) directives (`mount`, `bind`, `unmount`, `. <path>`, `srv <name> <addr>`, `clear`)\n";
 
 /// Dials an external 9P server endpoint (e.g., `unix:/tmp/foo.sock` or `tcp:127.0.0.1:5641`).
 #[async_trait]
@@ -531,7 +533,7 @@ impl Fid for NsCtlFid {
         let buf = match self.node {
             NsCtlNode::Root => Vec::new(),
             NsCtlNode::Ns => self.svc.format_ns().await,
-            NsCtlNode::Ctl => b"ctl: write namespace(6) directives (`mount`, `bind`, `unmount`, `. <path>`, `srv <name> <addr>`, `clear`)\n".to_vec(),
+            NsCtlNode::Ctl => CTL_HELP_BANNER.to_vec(),
         };
         let mut st = self.state.lock().await;
         st.open = true;
@@ -625,7 +627,10 @@ impl Fid for NsCtlFid {
     async fn stat(&self) -> Result<Stat> {
         match self.node {
             NsCtlNode::Root => Ok(Stat::new("/", self.qid(), 0o555, 0)),
-            NsCtlNode::Ctl => Ok(Stat::new("ctl", self.qid(), 0o666, 0)),
+            NsCtlNode::Ctl => {
+                let len = u64::try_from(CTL_HELP_BANNER.len()).unwrap_or(0);
+                Ok(Stat::new("ctl", self.qid(), 0o666, len))
+            }
             NsCtlNode::Ns => {
                 let len = u64::try_from(self.svc.format_ns().await.len()).unwrap_or(0);
                 Ok(Stat::new("ns", self.qid(), 0o444, len))
@@ -634,7 +639,10 @@ impl Fid for NsCtlFid {
     }
 
     async fn wstat(&self, changes: &StatChanges) -> Result<()> {
-        if changes.size == Some(0) && matches!(self.node, NsCtlNode::Ctl) {
+        if matches!(self.node, NsCtlNode::Ctl)
+            && changes.name.is_none()
+            && changes.size.unwrap_or(0) == 0
+        {
             return Ok(());
         }
         Err(Error::read_only("/ctl and /ns metadata is read-only"))
@@ -644,9 +652,10 @@ impl Fid for NsCtlFid {
         if !matches!(self.node, NsCtlNode::Root) {
             return Err(Error::not_dir("not a directory"));
         }
+        let ctl_len = u64::try_from(CTL_HELP_BANNER.len()).unwrap_or(0);
         let ns_len = u64::try_from(self.svc.format_ns().await.len()).unwrap_or(0);
         Ok(vec![
-            Stat::new("ctl", qid_for_nsctl_node(NsCtlNode::Ctl), 0o666, 0),
+            Stat::new("ctl", qid_for_nsctl_node(NsCtlNode::Ctl), 0o666, ctl_len),
             Stat::new("ns", qid_for_nsctl_node(NsCtlNode::Ns), 0o444, ns_len),
         ])
     }

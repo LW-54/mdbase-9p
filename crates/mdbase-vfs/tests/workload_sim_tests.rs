@@ -14,7 +14,7 @@ use false9_9p::wire::{
 };
 use mdbase_connect_client::mock::MockReplica;
 use mdbase_connect_client::types::{Include, RecordTarget, Value as WireValue};
-use mdbase_vfs::MdbaseVfs;
+use mdbase_vfs::{MdbaseVfs, VfsConfig};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf, WriteHalf};
 use tokio::task::JoinHandle;
 
@@ -536,6 +536,16 @@ impl P9LClient {
         let sec = cur.take_u64()?;
         let nanos = cur.take_u64()?;
         Ok((size, vers, (sec, nanos)))
+    }
+
+    async fn getattr_qid(&mut self, fid: u32) -> Result<(u8, u32, u64), WireErr> {
+        let mut body = Vec::with_capacity(12);
+        put_u32(&mut body, fid);
+        put_u64(&mut body, P9_STATS_BASIC);
+        let payload = self.rpc_expect(TGETATTR, RGETATTR, &body).await?;
+        let mut cur = WireCursor::new(&payload);
+        let _valid = cur.take_u64()?;
+        Ok(cur.take_qid()?)
     }
 
     async fn symlink(&mut self, dfid: u32, name: &str, target: &str) -> Result<(), WireErr> {
@@ -2164,4 +2174,438 @@ async fn run_remote_editor_sync_scenarios() -> Result<(), String> {
 async fn remote_editor_new_file_rename_hibernation_reset_and_transient_error_over_9p() {
     let res = run_remote_editor_sync_scenarios().await;
     assert!(res.is_ok(), "remote editor sync scenarios failed: {res:?}");
+}
+
+async fn seed_inline_and_yazi_replica(replica: &MockReplica) {
+    replica
+        .put_record_external(
+            "inline.md",
+            "---\ntitle: Alpha\nstatus: draft\n---\n# <{ title }>\nStatus: <{ status }>\nBody line 1.\n",
+        )
+        .await;
+    replica
+        .put_record_external("plain.md", "---\ntags:\n  - note\n---\nPlain body text.\n")
+        .await;
+    replica
+        .put_record_external(
+            "tasks/t1.md",
+            "---\ntype: task\nstatus: open\npriority: 1\n---\nFirst task\n",
+        )
+        .await;
+    replica
+        .put_record_external(
+            "views/recent.base",
+            "filters:\n  and:\n    - 'file.mtime != null'\n    - 'today() != null'\nviews:\n  - type: table\n    name: All\n    order:\n      - file.name\n",
+        )
+        .await;
+}
+
+async fn edit_existing_fid_overwrite(
+    cli: &mut P9LClient,
+    path: &str,
+    first: &[u8],
+    second: Option<&[u8]>,
+) -> Result<(), String> {
+    let fid = cli
+        .walk_path(path)
+        .await
+        .map_err(|e| format!("walk {path}: {e}"))?;
+    let res = async {
+        cli.lopen(fid, O_RDWR).await?;
+        cli.truncate(fid, 0).await?;
+        cli.write_all(fid, 0, first).await?;
+        cli.fsync(fid, 0).await?;
+        if let Some(next_bytes) = second {
+            cli.truncate(fid, 0).await?;
+            cli.write_all(fid, 0, next_bytes).await?;
+            cli.fsync(fid, 0).await?;
+        }
+        Ok::<(), WireErr>(())
+    }
+    .await;
+    let clunk_res = cli.clunk(fid).await;
+    res.map_err(|e| format!("edit {path}: {e}"))?;
+    clunk_res.map_err(|e| format!("clunk {path}: {e}"))
+}
+
+async fn verify_inline_multi_fsync_and_plain(cli: &mut P9LClient) -> Result<(), String> {
+    let initial = String::from_utf8(p9_read_path(cli, "inline/inline.md").await?)
+        .map_err(|e| format!("inline/inline.md utf8: {e}"))?;
+    if initial != "# Alpha\nStatus: draft\nBody line 1.\n" {
+        return Err(format!("unexpected initial inline/inline.md: {initial:?}"));
+    }
+
+    edit_existing_fid_overwrite(
+        cli,
+        "inline/inline.md",
+        b"# Beta\nStatus: active\nBody line 1 updated.\n",
+        Some(b"# Gamma\nStatus: shipped\nBody line 2.\n"),
+    )
+    .await?;
+
+    let after = String::from_utf8(p9_read_path(cli, "inline/inline.md").await?)
+        .map_err(|e| format!("inline/inline.md after utf8: {e}"))?;
+    if after != "# Gamma\nStatus: shipped\nBody line 2.\n" {
+        return Err(format!("unexpected inline/inline.md after save: {after:?}"));
+    }
+    let raw_inline = String::from_utf8(p9_read_path(cli, "raw/inline.md").await?)
+        .map_err(|e| format!("raw/inline.md utf8: {e}"))?;
+    for expected in [
+        "<{ title }>",
+        "<{ status }>",
+        "title: Gamma",
+        "status: shipped",
+        "Body line 2.",
+    ] {
+        if !raw_inline.contains(expected) {
+            return Err(format!(
+                "raw/inline.md missing {expected:?} after multi-fsync:\n{raw_inline}"
+            ));
+        }
+    }
+
+    edit_existing_fid_overwrite(cli, "inline/plain.md", b"Updated plain body.\n", None).await?;
+    let raw_plain = String::from_utf8(p9_read_path(cli, "raw/plain.md").await?)
+        .map_err(|e| format!("raw/plain.md utf8: {e}"))?;
+    for expected in ["tags:", "- note", "Updated plain body."] {
+        if !raw_plain.contains(expected) {
+            return Err(format!(
+                "raw/plain.md missing {expected:?} after inline save:\n{raw_plain}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn verify_inline_atomic_rename(cli: &mut P9LClient) -> Result<(), String> {
+    let tmp_dir = cli
+        .walk_path("inline")
+        .await
+        .map_err(|e| format!("walk inline for atomic tmp: {e}"))?;
+    let create_res = async {
+        cli.lcreate(tmp_dir, ".inline.md.tmp", O_RDWR, 0o644)
+            .await?;
+        cli.write_all(tmp_dir, 0, b"# Delta\nStatus: done\nAtomic save.\n")
+            .await?;
+        cli.fsync(tmp_dir, 0).await
+    }
+    .await;
+    let clunk_tmp = cli.clunk(tmp_dir).await;
+    create_res.map_err(|e| format!("create/write/fsync inline/.inline.md.tmp: {e}"))?;
+    clunk_tmp.map_err(|e| format!("clunk inline/.inline.md.tmp: {e}"))?;
+
+    let mv_dir = cli
+        .walk_path("inline")
+        .await
+        .map_err(|e| format!("walk inline for rename_at: {e}"))?;
+    let mv_res = cli
+        .rename_at(mv_dir, ".inline.md.tmp", mv_dir, "inline.md")
+        .await;
+    let _ = cli.clunk(mv_dir).await;
+    mv_res.map_err(|e| format!("rename_at .inline.md.tmp -> inline.md: {e}"))?;
+
+    match cli.walk_path("inline/.inline.md.tmp").await {
+        Err(WireErr::Rlerror(2)) => {}
+        Ok(stale) => {
+            let _ = cli.clunk(stale).await;
+            return Err("inline/.inline.md.tmp still exists after rename_at".to_owned());
+        }
+        Err(other) => {
+            return Err(format!(
+                "unexpected error walking removed tmp file: {other:?}"
+            ));
+        }
+    }
+
+    let after = String::from_utf8(p9_read_path(cli, "inline/inline.md").await?)
+        .map_err(|e| format!("inline/inline.md atomic utf8: {e}"))?;
+    if after != "# Delta\nStatus: done\nAtomic save.\n" {
+        return Err(format!(
+            "unexpected inline/inline.md after rename: {after:?}"
+        ));
+    }
+    let raw_inline = String::from_utf8(p9_read_path(cli, "raw/inline.md").await?)
+        .map_err(|e| format!("raw/inline.md atomic utf8: {e}"))?;
+    for expected in [
+        "<{ title }>",
+        "<{ status }>",
+        "title: Delta",
+        "status: done",
+        "Atomic save.",
+    ] {
+        if !raw_inline.contains(expected) {
+            return Err(format!(
+                "raw/inline.md missing {expected:?} after atomic rename:\n{raw_inline}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn verify_views_base_file(cli: &mut P9LClient) -> Result<(), String> {
+    let views_fid = cli
+        .walk_path("views/views")
+        .await
+        .map_err(|e| format!("walk views/views: {e}"))?;
+    let view_dirs = async {
+        cli.lopen(views_fid, O_RDONLY).await?;
+        cli.readdir_names(views_fid, 65_536).await
+    }
+    .await;
+    let _ = cli.clunk(views_fid).await;
+    let view_dirs = view_dirs.map_err(|e| format!("readdir views/views: {e}"))?;
+    if !view_dirs.contains("recent") {
+        return Err(format!("views/views missing recent: {view_dirs:?}"));
+    }
+
+    let table_path = "views/views/recent/All/@table.md";
+    let body = String::from_utf8(p9_read_path(cli, table_path).await?)
+        .map_err(|e| format!("{table_path} utf8: {e}"))?;
+    if !body.contains("inline.md") {
+        return Err(format!("{table_path} missing inline.md:\n{body}"));
+    }
+    Ok(())
+}
+
+async fn inspect_p9_dir_and_children(
+    cli: &mut P9LClient,
+    path: &str,
+    ancestors: &BTreeSet<u64>,
+) -> Result<(u64, Vec<String>), String> {
+    let label = if path.is_empty() { "/" } else { path };
+    let fid = cli
+        .walk_path(path)
+        .await
+        .map_err(|e| format!("walk {label}: {e}"))?;
+    let dir_res = async {
+        let (qtype, _vers, qpath) = cli
+            .getattr_qid(fid)
+            .await
+            .map_err(|e| format!("getattr {label}: {e}"))?;
+        if (qtype & 0x80) == 0 {
+            return Err(format!("{label} expected QTDIR, got qtype={qtype:#x}"));
+        }
+        if ancestors.contains(&qpath) {
+            return Err(format!(
+                "{label} Qid.path {qpath:#x} collides with ancestor trail {ancestors:?}"
+            ));
+        }
+        match cli.walk(fid, &[".git"]).await {
+            Err(WireErr::Rlerror(2)) => {}
+            Ok(git_fid) => {
+                let _ = cli.clunk(git_fid).await;
+                return Err(format!("{label}/.git unexpectedly resolved"));
+            }
+            Err(other) => {
+                return Err(format!("{label}/.git expected ENOENT (2), got {other:?}"));
+            }
+        }
+        let dotdot = cli
+            .walk(fid, &[".."])
+            .await
+            .map_err(|e| format!("{label}/.. walk failed: {e}"))?;
+        let _ = cli.clunk(dotdot).await;
+        cli.lopen(fid, O_RDONLY)
+            .await
+            .map_err(|e| format!("lopen {label}: {e}"))?;
+        let names = cli
+            .readdir_names(fid, 65_536)
+            .await
+            .map_err(|e| format!("readdir {label}: {e}"))?;
+        Ok((qpath, names))
+    }
+    .await;
+    let _ = cli.clunk(fid).await;
+    let (qpath, names) = dir_res?;
+
+    let walk_fid = cli
+        .walk_path(path)
+        .await
+        .map_err(|e| format!("re-walk {label}: {e}"))?;
+    let mut child_dirs = Vec::new();
+    let check_children = async {
+        for name in &names {
+            let cfid = cli
+                .walk(walk_fid, &[name.as_str()])
+                .await
+                .map_err(|e| format!("walk child {label}/{name}: {e}"))?;
+            let qres = cli.getattr_qid(cfid).await;
+            let _ = cli.clunk(cfid).await;
+            let (cqtype, _cvers, cqpath) =
+                qres.map_err(|e| format!("getattr child {label}/{name}: {e}"))?;
+            if (cqtype & 0x80) != 0 {
+                if cqpath == qpath || ancestors.contains(&cqpath) {
+                    return Err(format!(
+                        "child dir {label}/{name} qpath {cqpath:#x} collides with ancestor"
+                    ));
+                }
+                let child_path = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}/{name}")
+                };
+                child_dirs.push(child_path);
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let _ = cli.clunk(walk_fid).await;
+    check_children?;
+    Ok((qpath, child_dirs))
+}
+
+async fn bind_sx_for_crawl(cli: &mut P9LClient) -> Result<(), String> {
+    let ctl_fid = cli
+        .walk_path("ctl")
+        .await
+        .map_err(|e| format!("walk ctl: {e}"))?;
+    let res = async {
+        cli.lopen(ctl_fid, O_RDWR).await?;
+        cli.write_all(ctl_fid, 0, b"bind /srv/structex /sx\n").await
+    }
+    .await;
+    let clunk_res = cli.clunk(ctl_fid).await;
+    res.map_err(|e| format!("write ctl bind /srv/structex /sx: {e}"))?;
+    clunk_res.map_err(|e| format!("clunk ctl: {e}"))
+}
+
+async fn verify_invalid_over_and_inline_over(cli: &mut P9LClient) -> Result<(), String> {
+    for invalid_over in ["q/@over/q", "q/@over/srv", "q/@over/ctl", "q/@over/sx"] {
+        match cli.walk_path(invalid_over).await {
+            Err(WireErr::Rlerror(2)) => {}
+            Ok(bad_fid) => {
+                let _ = cli.clunk(bad_fid).await;
+                return Err(format!("{invalid_over} unexpectedly resolved"));
+            }
+            Err(other) => {
+                return Err(format!("{invalid_over} expected ENOENT (2), got {other:?}"));
+            }
+        }
+    }
+
+    let over_inline_fid = cli
+        .walk_path("q/@over/inline/@@")
+        .await
+        .map_err(|e| format!("walk q/@over/inline/@@: {e}"))?;
+    let over_names = async {
+        cli.lopen(over_inline_fid, O_RDONLY).await?;
+        cli.readdir_names(over_inline_fid, 65_536).await
+    }
+    .await;
+    let _ = cli.clunk(over_inline_fid).await;
+    let over_names = over_names.map_err(|e| format!("readdir q/@over/inline/@@: {e}"))?;
+    if !over_names.contains("inline.md") {
+        return Err(format!(
+            "q/@over/inline/@@ missing inline.md: {over_names:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn crawl_yazi_root_and_builders(cli: &mut P9LClient) -> Result<(), String> {
+    let mut stack = vec![(String::new(), 0_usize, BTreeSet::new())];
+    while let Some((dir_path, depth, ancestors)) = stack.pop() {
+        let (qpath, child_dirs) = inspect_p9_dir_and_children(cli, &dir_path, &ancestors).await?;
+        if depth < 3 {
+            let mut next_ancestors = ancestors;
+            next_ancestors.insert(qpath);
+            for child in child_dirs {
+                stack.push((child, depth.saturating_add(1), next_ancestors.clone()));
+            }
+        }
+    }
+
+    bind_sx_for_crawl(cli).await?;
+
+    for builder_path in [
+        "q",
+        "q/@@",
+        "q/@type",
+        "q/@by",
+        "q/@by/status",
+        "q/@group",
+        "q/@order",
+        "q/@select",
+        "q/@over",
+        "q/@in",
+        "q/@where",
+        "q/@type/task",
+        "q/@type/task/@@",
+        "sx",
+        "sx/@over",
+        "sx/@rule",
+        "sx/@x",
+        "sx/@cel",
+        "sx/@slice",
+        "sx/@file",
+        "raw/@sx",
+        "raw/@q",
+        "inline/@sx",
+        "inline/@q",
+    ] {
+        let mut ancestors = BTreeSet::new();
+        let root_fid = cli
+            .walk_path("")
+            .await
+            .map_err(|e| format!("walk root for {builder_path}: {e}"))?;
+        let rq = cli.getattr_qid(root_fid).await;
+        let _ = cli.clunk(root_fid).await;
+        let (_, _, root_qpath) = rq.map_err(|e| format!("getattr root: {e}"))?;
+        ancestors.insert(root_qpath);
+
+        let mut prefix = String::new();
+        let segs: Vec<&str> = builder_path.split('/').collect();
+        if let Some((_last, prefixes)) = segs.split_last() {
+            for seg in prefixes {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                let pfid = cli
+                    .walk_path(&prefix)
+                    .await
+                    .map_err(|e| format!("walk ancestor {prefix}: {e}"))?;
+                let pq = cli.getattr_qid(pfid).await;
+                let _ = cli.clunk(pfid).await;
+                let (_, _, pqpath) = pq.map_err(|e| format!("getattr ancestor {prefix}: {e}"))?;
+                ancestors.insert(pqpath);
+            }
+        }
+        let _ = inspect_p9_dir_and_children(cli, builder_path, &ancestors).await?;
+    }
+
+    verify_invalid_over_and_inline_over(cli).await
+}
+
+async fn run_micro_inline_and_yazi_crawl() -> Result<(), String> {
+    let replica = MockReplica::new();
+    seed_inline_and_yazi_replica(&replica).await;
+    let client = replica
+        .connect()
+        .await
+        .map_err(|e| format!("mock connect failed: {e}"))?;
+    let vfs = MdbaseVfs::connect_and_hydrate_with_config(
+        client,
+        VfsConfig {
+            init_9p: true,
+            ..VfsConfig::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("hydrate with init_9p failed: {e}"))?;
+    let mut cli = P9LClient::connect(vfs.service(), "").await?;
+    verify_inline_multi_fsync_and_plain(&mut cli).await?;
+    verify_inline_atomic_rename(&mut cli).await?;
+    verify_views_base_file(&mut cli).await?;
+    crawl_yazi_root_and_builders(&mut cli).await
+}
+
+#[tokio::test]
+async fn micro_inline_and_yazi_tree_crawl_9p2000l() {
+    let res = run_micro_inline_and_yazi_crawl().await;
+    assert!(
+        res.is_ok(),
+        "micro inline and yazi tree crawl failed: {res:?}"
+    );
 }

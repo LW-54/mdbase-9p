@@ -6,10 +6,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::{Mutex, RwLock};
 
+use crate::dotfs::DotFsBackend;
 use crate::dotfs::fsproto::{check_path, parent_path};
-use crate::error::{Errno, Error, Result};
-use crate::service::{Fid, Service, validate_open_dir};
+use crate::error::{Error, Result};
+use crate::service::{Fid, Service, SubtreeService, validate_open_dir};
 use crate::types::{OpenFlags, Qid, Stat, StatChanges, StatFs, is_valid_component, qid_path};
+use crate::union::{UnionDirFid, UnionLayer, UnionParentHook, UnionService, walk_layer};
 
 /// Plan 9 union mount placement (`bind(1)` / `sysbind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,18 +70,36 @@ impl BindOptions {
     }
 }
 
-#[derive(Clone)]
-struct MountEntry {
-    service: Arc<dyn Service>,
-    service_aname: String,
-    create: bool,
-    hidden: bool,
+/// Public snapshot descriptor for one active mount layer in [`Namespace`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountInfo {
+    pub target: String,
+    pub label: String,
+    pub create: bool,
+    pub hidden: bool,
+    pub mode: BindMode,
 }
 
 #[derive(Default)]
 struct MountTable {
-    mounts: BTreeMap<String, Vec<MountEntry>>,
+    mounts: BTreeMap<String, Vec<UnionLayer>>,
+    unions: BTreeMap<String, Arc<UnionService>>,
     anames: BTreeMap<String, Arc<dyn Service>>,
+}
+
+impl MountTable {
+    fn sync_union_cache(&mut self, id: &str, norm: &str) {
+        let Some(layers) = self.mounts.get(norm) else {
+            self.unions.remove(norm);
+            return;
+        };
+        if layers.len() > 1 {
+            let union = UnionService::new(format!("{id}:union:{norm}"), layers.clone());
+            self.unions.insert(norm.to_owned(), union);
+        } else {
+            self.unions.remove(norm);
+        }
+    }
 }
 
 struct NamespaceInner {
@@ -92,7 +112,7 @@ impl NamespaceInner {
         Qid::dir(qid_path(&self.id, path), 0)
     }
 
-    async fn layers_at(&self, path: &str) -> Vec<MountEntry> {
+    async fn layers_at(&self, path: &str) -> Vec<UnionLayer> {
         self.table
             .read()
             .await
@@ -100,6 +120,10 @@ impl NamespaceInner {
             .get(path)
             .cloned()
             .unwrap_or_default()
+    }
+
+    async fn union_at(&self, path: &str) -> Option<Arc<UnionService>> {
+        self.table.read().await.unions.get(path).cloned()
     }
 
     async fn has_mount_or_ancestor_dir(&self, path: &str) -> bool {
@@ -112,6 +136,25 @@ impl NamespaceInner {
         }
         let prefix = format!("{path}/");
         let found = table.mounts.keys().any(|m| m.starts_with(&prefix));
+        drop(table);
+        found
+    }
+
+    async fn has_visible_mount_or_descendant(&self, path: &str) -> bool {
+        let table = self.table.read().await;
+        if let Some(layers) = table.mounts.get(path)
+            && layers.iter().any(|l| !l.hidden)
+        {
+            return true;
+        }
+        let prefix = if path == "/" {
+            "/".to_owned()
+        } else {
+            format!("{path}/")
+        };
+        let found = table.mounts.iter().any(|(m, layers)| {
+            m != path && m.starts_with(&prefix) && layers.iter().any(|l| !l.hidden)
+        });
         drop(table);
         found
     }
@@ -131,14 +174,14 @@ impl NamespaceInner {
         found
     }
 
-    async fn visible_child_mounts(&self, dir_path: &str) -> Vec<(String, Vec<MountEntry>)> {
+    async fn visible_child_mounts(&self, dir_path: &str) -> Vec<(String, Vec<UnionLayer>)> {
         let prefix = if dir_path == "/" {
             "/".to_owned()
         } else {
             format!("{dir_path}/")
         };
         let table = self.table.read().await;
-        let mut children: BTreeMap<String, Vec<MountEntry>> = BTreeMap::new();
+        let mut children: BTreeMap<String, Vec<UnionLayer>> = BTreeMap::new();
         for (mpath, entries) in &table.mounts {
             let Some(rest) = mpath.strip_prefix(&prefix) else {
                 continue;
@@ -147,9 +190,11 @@ impl NamespaceInner {
                 continue;
             }
             if let Some((dir_name, _)) = rest.split_once('/') {
-                children.entry(dir_name.to_owned()).or_default();
+                if entries.iter().any(|e| !e.hidden) {
+                    children.entry(dir_name.to_owned()).or_default();
+                }
             } else {
-                let visible: Vec<MountEntry> =
+                let visible: Vec<UnionLayer> =
                     entries.iter().filter(|e| !e.hidden).cloned().collect();
                 if !visible.is_empty() {
                     children.insert(rest.to_owned(), visible);
@@ -161,7 +206,7 @@ impl NamespaceInner {
     }
 }
 
-/// Dynamic Plan 9 per-session/per-app mount table (`bind`, union dirs, hidden dot-mounts, and `aname` scopes).
+/// Dynamic Plan 9 per-session/per-app mount table (`mount`, `bind`, `unmount`, union dirs, hidden dot-mounts, and `aname` scopes).
 #[derive(Clone)]
 pub struct Namespace {
     inner: Arc<NamespaceInner>,
@@ -178,25 +223,52 @@ impl Namespace {
         })
     }
 
-    /// Mount `service` at `mount_path` (`"/"`, `"/raw"`, `"/types/note"`, etc.).
+    /// Mount `service` directly at `mount_path` without an attach specifier.
     ///
     /// # Errors
-    /// Returns `Einval` if `mount_path` is not a valid normalized path.
+    /// Returns `Einval` if `mount_path` is invalid.
     pub async fn bind(
         &self,
         mount_path: &str,
         service: Arc<dyn Service>,
         opts: BindOptions,
     ) -> Result<()> {
+        self.mount_service(mount_path, service, "", "", opts).await
+    }
+
+    /// Mount `service` (with `aname` specifier and human-readable `label`) at `mount_path`.
+    ///
+    /// # Errors
+    /// Returns `Einval` if `mount_path` is not a valid normalized path.
+    pub async fn mount_service(
+        &self,
+        mount_path: &str,
+        service: Arc<dyn Service>,
+        aname: impl Into<String>,
+        label: impl Into<String>,
+        opts: BindOptions,
+    ) -> Result<()> {
         let norm = normalize_mount_path(mount_path)?;
-        let entry = MountEntry {
+        let aname_s = aname.into();
+        let label_s = label.into();
+        let display = if label_s.is_empty() {
+            if aname_s.is_empty() {
+                "service".to_owned()
+            } else {
+                format!("service:{aname_s}")
+            }
+        } else {
+            label_s
+        };
+        let entry = UnionLayer {
             service,
-            service_aname: String::new(),
+            aname: aname_s,
             create: opts.create,
             hidden: opts.hidden,
+            label: display,
         };
         let mut table = self.inner.table.write().await;
-        let list = table.mounts.entry(norm).or_default();
+        let list = table.mounts.entry(norm.clone()).or_default();
         match opts.mode {
             BindMode::Replace => {
                 list.clear();
@@ -209,18 +281,113 @@ impl Namespace {
                 list.push(entry);
             }
         }
+        table.sync_union_cache(&self.inner.id, &norm);
         drop(table);
         Ok(())
     }
 
-    /// Bind a walk-only hidden directory (e.g., `/.fs`, `/.mdbase`) omitted from parent `readdir`.
+    /// Resolve `source_path` in the current namespace into an independent [`Arc<dyn Service>`],
+    /// preserving live handles even if `source_path` is later unmounted (`bind(2)` semantics).
+    ///
+    /// # Errors
+    /// Returns `Enoent` or `Einval` if `source_path` does not exist in the mount table.
+    pub async fn resolve_bind_source(&self, source_path: &str) -> Result<Arc<dyn Service>> {
+        let norm = normalize_mount_path(source_path)?;
+        let parts: Vec<String> = norm
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+
+        let matched = {
+            let table = self.inner.table.read().await;
+            let mut found = None;
+            for split in (0..=parts.len()).rev() {
+                let prefix = if split == 0 {
+                    "/".to_owned()
+                } else {
+                    format!("/{}", parts.get(..split).unwrap_or(&[]).join("/"))
+                };
+                if let Some(layers) = table.mounts.get(&prefix) {
+                    let sub = parts.get(split..).unwrap_or(&[]).to_vec();
+                    let union = table.unions.get(&prefix).cloned();
+                    found = Some((prefix, layers.clone(), union, sub));
+                    break;
+                }
+            }
+            drop(table);
+            found
+        };
+
+        let Some((_, layers, union, sub)) = matched else {
+            return Err(Error::not_found(format!(
+                "missing bind source {source_path:?}"
+            )));
+        };
+
+        if let Some(u) = union {
+            let svc: Arc<dyn Service> = u;
+            if sub.is_empty() {
+                return Ok(svc);
+            }
+            if let Some(res) = svc.bind_target("", &sub).await {
+                return res;
+            }
+            return Ok(svc);
+        }
+
+        let Some(first) = layers.first() else {
+            return Err(Error::not_found(format!(
+                "empty mount layer at {source_path:?}"
+            )));
+        };
+        if let Some(res) = first.service.bind_target(&first.aname, &sub).await {
+            return res;
+        }
+        if sub.is_empty() && first.aname.is_empty() {
+            return Ok(Arc::clone(&first.service));
+        }
+        // Validate subtree exists eagerly so bad bind paths fail cleanly.
+        let root = first.service.attach(&first.aname, "ns", None).await?;
+        let walked = root.walk(&sub).await;
+        let _ = root.clunk().await;
+        let (_, dest) = walked?;
+        let target =
+            dest.ok_or_else(|| Error::not_found(format!("missing bind source {source_path:?}")))?;
+        let _ = target.clunk().await;
+        Ok(Arc::new(SubtreeService::new(
+            Arc::clone(&first.service),
+            first.aname.clone(),
+            sub,
+        )))
+    }
+
+    /// Plan 9 `bind`: bind `source_path` in the current namespace onto `target_path`.
+    ///
+    /// # Errors
+    /// Returns an error if `source_path` cannot be resolved or `target_path` is invalid.
+    pub async fn bind_path(
+        &self,
+        source_path: &str,
+        target_path: &str,
+        opts: BindOptions,
+    ) -> Result<()> {
+        let svc = self.resolve_bind_source(source_path).await?;
+        self.mount_service(target_path, svc, "", source_path, opts)
+            .await
+    }
+
+    /// Bind a walk-only hidden directory (e.g., `/.fs`) omitted from parent `readdir`.
     ///
     /// # Errors
     /// Returns `Einval` if `mount_path` is invalid.
     pub async fn bind_hidden(&self, mount_path: &str, service: Arc<dyn Service>) -> Result<()> {
-        self.bind(
+        self.mount_service(
             mount_path,
             service,
+            "",
+            mount_path,
             BindOptions::replace().with_hidden(true),
         )
         .await
@@ -237,18 +404,89 @@ impl Namespace {
     /// Remove all mounts bound directly at `mount_path`, returning `true` if any existed.
     ///
     /// # Errors
-    /// Returns `Einval` if `mount_path` is not a valid normalized path.
+    /// Returns `Einval` if `mount_path` is invalid.
     pub async fn unbind(&self, mount_path: &str) -> Result<bool> {
         let norm = normalize_mount_path(mount_path)?;
-        let existed = self
-            .inner
-            .table
-            .write()
-            .await
-            .mounts
-            .remove(&norm)
-            .is_some();
+        let mut table = self.inner.table.write().await;
+        let existed = table.mounts.remove(&norm).is_some();
+        table.unions.remove(&norm);
+        drop(table);
         Ok(existed)
+    }
+
+    /// Remove either a matching source layer or all layers at `mount_path`.
+    ///
+    /// # Errors
+    /// Returns `Einval` if `mount_path` is invalid or `Enoent` if nothing matched.
+    pub async fn unmount(&self, source_label: Option<&str>, mount_path: &str) -> Result<()> {
+        let norm = normalize_mount_path(mount_path)?;
+        let mut table = self.inner.table.write().await;
+        if let Some(src) = source_label {
+            let norm_src = normalize_mount_path(src).unwrap_or_else(|_| src.to_owned());
+            let Some(list) = table.mounts.get_mut(&norm) else {
+                drop(table);
+                return Err(Error::not_found(format!("not mounted: {norm}")));
+            };
+            let before = list.len();
+            list.retain(|layer| layer.label != src && layer.label != norm_src);
+            if list.len() == before {
+                drop(table);
+                return Err(Error::not_found(format!("no mount `{src}` on {norm}")));
+            }
+            if list.is_empty() {
+                table.mounts.remove(&norm);
+            }
+            table.sync_union_cache(&self.inner.id, &norm);
+        } else if table.mounts.remove(&norm).is_some() {
+            table.unions.remove(&norm);
+        } else {
+            drop(table);
+            return Err(Error::not_found(format!("not mounted: {norm}")));
+        }
+        drop(table);
+        Ok(())
+    }
+
+    /// Snapshot current non-hidden mount points and layers for `/ns`.
+    pub async fn snapshot_mounts(&self) -> Vec<MountInfo> {
+        let table = self.inner.table.read().await;
+        let mut out = Vec::new();
+        for (target, layers) in &table.mounts {
+            for (idx, layer) in layers.iter().enumerate() {
+                if layer.hidden {
+                    continue;
+                }
+                let mode = if idx == 0 {
+                    BindMode::Replace
+                } else {
+                    BindMode::After
+                };
+                out.push(MountInfo {
+                    target: target.clone(),
+                    label: layer.label.clone(),
+                    create: layer.create,
+                    hidden: layer.hidden,
+                    mode,
+                });
+            }
+        }
+        drop(table);
+        out
+    }
+
+    /// Remove all non-hidden user mounts (used by Plan 9 `clear` before keeping/restoring system paths).
+    pub async fn clear_visible(&self) {
+        let mut table = self.inner.table.write().await;
+        table.mounts.retain(|_, layers| {
+            layers.retain(|l| l.hidden);
+            !layers.is_empty()
+        });
+        let ids: Vec<String> = table.mounts.keys().cloned().collect();
+        table.unions.clear();
+        for k in ids {
+            table.sync_union_cache(&self.inner.id, &k);
+        }
+        drop(table);
     }
 }
 
@@ -262,27 +500,39 @@ impl Service for Namespace {
                 return svc.attach("", uname, n_uname).await;
             }
             let candidate = format!("/{trimmed}");
-            if let Some(first) = self
-                .inner
-                .layers_at(&candidate)
-                .await
-                .into_iter()
-                .find(|l| !l.hidden)
-            {
-                return first
-                    .service
-                    .attach(&first.service_aname, uname, n_uname)
-                    .await;
+            let has_desc = self.inner.has_descendant_mount(&candidate).await;
+            let layers = self.inner.layers_at(&candidate).await;
+            if !has_desc && layers.iter().any(|l| !l.hidden) {
+                if layers.len() > 1
+                    && let Some(union) = self.inner.union_at(&candidate).await
+                {
+                    return union.root_fid(uname, n_uname, None).await;
+                }
+                if let Some(first) = layers.iter().find(|l| !l.hidden) {
+                    return first.service.attach(&first.aname, uname, n_uname).await;
+                }
+            }
+            if self.inner.has_visible_mount_or_descendant(&candidate).await {
+                return Ok(Arc::new(RootDirFid {
+                    ns: Arc::clone(&self.inner),
+                    uname: uname.to_owned(),
+                    n_uname,
+                    root_bound: candidate.clone(),
+                    state: Mutex::new(NsDirState {
+                        path: candidate,
+                        open: None,
+                        delegated: None,
+                    }),
+                }));
             }
             return Err(Error::not_found(format!("unknown attach target {aname:?}")));
         }
 
-        // If a single service is bound at `"/"` and there are no other visible/hidden mounts,
-        // still use RootDirFid when sub-mounts exist, or delegate cleanly if Replace at "/".
         Ok(Arc::new(RootDirFid {
             ns: Arc::clone(&self.inner),
             uname: uname.to_owned(),
             n_uname,
+            root_bound: "/".to_owned(),
             state: Mutex::new(NsDirState {
                 path: "/".to_owned(),
                 open: None,
@@ -293,6 +543,77 @@ impl Service for Namespace {
 
     async fn statfs(&self) -> Result<StatFs> {
         Ok(StatFs::default())
+    }
+
+    fn dotfs_backend(&self, aname: &str) -> Option<Arc<dyn DotFsBackend>> {
+        let trimmed = aname.trim().trim_matches('/');
+        let path = if trimmed.is_empty() {
+            "/.fs".to_owned()
+        } else {
+            format!("/{trimmed}/.fs")
+        };
+        let Ok(table) = self.inner.table.try_read() else {
+            return None;
+        };
+        if !trimmed.is_empty()
+            && let Some(union) = table.unions.get(&format!("/{trimmed}"))
+        {
+            return union.dotfs_backend("");
+        }
+        table
+            .mounts
+            .get(&path)
+            .and_then(|layers| layers.first())
+            .and_then(|l| l.service.dotfs_backend(&l.aname))
+    }
+
+    async fn bind_target(
+        &self,
+        aname: &str,
+        subpath: &[String],
+    ) -> Option<Result<Arc<dyn Service>>> {
+        let base = aname.trim().trim_matches('/');
+        let mut target = if base.is_empty() {
+            String::new()
+        } else {
+            format!("/{base}")
+        };
+        for seg in subpath {
+            target.push('/');
+            target.push_str(seg);
+        }
+        if target.is_empty() {
+            target.push('/');
+        }
+        Some(self.resolve_bind_source(&target).await)
+    }
+}
+
+struct RootHook {
+    ns: Arc<NamespaceInner>,
+    parent_path: String,
+    mount_name: String,
+    root_bound: String,
+}
+
+#[async_trait]
+impl UnionParentHook for RootHook {
+    async fn parent_fid(&self, uname: &str, n_uname: Option<u32>) -> Result<Arc<dyn Fid>> {
+        Ok(Arc::new(RootDirFid {
+            ns: Arc::clone(&self.ns),
+            uname: uname.to_owned(),
+            n_uname,
+            root_bound: self.root_bound.clone(),
+            state: Mutex::new(NsDirState {
+                path: self.parent_path.clone(),
+                open: None,
+                delegated: None,
+            }),
+        }))
+    }
+
+    fn root_name(&self) -> Option<&str> {
+        Some(&self.mount_name)
     }
 }
 
@@ -306,6 +627,7 @@ struct RootDirFid {
     ns: Arc<NamespaceInner>,
     uname: String,
     n_uname: Option<u32>,
+    root_bound: String,
     state: Mutex<NsDirState>,
 }
 
@@ -320,6 +642,7 @@ impl RootDirFid {
                 ns: Arc::clone(&self.ns),
                 uname: self.uname.clone(),
                 n_uname: self.n_uname,
+                root_bound: self.root_bound.clone(),
                 state: Mutex::new(NsDirState {
                     path: cur_path.to_owned(),
                     open: None,
@@ -328,11 +651,16 @@ impl RootDirFid {
             }));
         }
         if name == ".." {
-            let up = parent_path(cur_path).to_owned();
+            let up = if cur_path == self.root_bound {
+                self.root_bound.clone()
+            } else {
+                parent_path(cur_path).to_owned()
+            };
             return Ok(Arc::new(Self {
                 ns: Arc::clone(&self.ns),
                 uname: self.uname.clone(),
                 n_uname: self.n_uname,
+                root_bound: self.root_bound.clone(),
                 state: Mutex::new(NsDirState {
                     path: up,
                     open: None,
@@ -346,21 +674,35 @@ impl RootDirFid {
 
         let child_path = join_ns_path(cur_path, name);
         let direct_layers = self.ns.layers_at(&child_path).await;
-        if let [first] = direct_layers.as_slice()
-            && !self.ns.has_descendant_mount(&child_path).await
-        {
-            let root = first
-                .service
-                .attach(&first.service_aname, &self.uname, self.n_uname)
-                .await?;
-            return Ok(Arc::new(MountedSubtreeFid {
-                ns: Arc::clone(&self.ns),
-                uname: self.uname.clone(),
-                n_uname: self.n_uname,
-                mount_path: child_path,
-                depth: 0,
-                inner: root,
-            }));
+        if !self.ns.has_descendant_mount(&child_path).await {
+            if let [first] = direct_layers.as_slice() {
+                let root = first
+                    .service
+                    .attach(&first.aname, &self.uname, self.n_uname)
+                    .await?;
+                return Ok(Arc::new(MountedSubtreeFid {
+                    ns: Arc::clone(&self.ns),
+                    uname: self.uname.clone(),
+                    n_uname: self.n_uname,
+                    mount_path: child_path,
+                    root_bound: self.root_bound.clone(),
+                    layer_service: Arc::clone(&first.service),
+                    layer_aname: first.aname.clone(),
+                    depth: 0,
+                    inner: root,
+                }));
+            }
+            if direct_layers.len() > 1
+                && let Some(union) = self.ns.union_at(&child_path).await
+            {
+                let hook: Arc<dyn UnionParentHook> = Arc::new(RootHook {
+                    ns: Arc::clone(&self.ns),
+                    parent_path: cur_path.to_owned(),
+                    mount_name: name.to_owned(),
+                    root_bound: self.root_bound.clone(),
+                });
+                return union.root_fid(&self.uname, self.n_uname, Some(hook)).await;
+            }
         }
 
         if self.ns.has_mount_or_ancestor_dir(&child_path).await {
@@ -368,6 +710,7 @@ impl RootDirFid {
                 ns: Arc::clone(&self.ns),
                 uname: self.uname.clone(),
                 n_uname: self.n_uname,
+                root_bound: self.root_bound.clone(),
                 state: Mutex::new(NsDirState {
                     path: child_path,
                     open: None,
@@ -376,11 +719,19 @@ impl RootDirFid {
             }));
         }
 
-        // Check union mounts bound at `cur_path` itself.
+        self.walk_child_layers(cur_path, name, &child_path).await
+    }
+
+    async fn walk_child_layers(
+        &self,
+        cur_path: &str,
+        name: &str,
+        child_path: &str,
+    ) -> Result<Arc<dyn Fid>> {
         for layer in self.ns.layers_at(cur_path).await {
             let attached = layer
                 .service
-                .attach(&layer.service_aname, &self.uname, self.n_uname)
+                .attach(&layer.aname, &self.uname, self.n_uname)
                 .await?;
             let names = [name.to_owned()];
             let walked = attached.walk(&names).await;
@@ -391,6 +742,9 @@ impl RootDirFid {
                     uname: self.uname.clone(),
                     n_uname: self.n_uname,
                     mount_path: cur_path.to_owned(),
+                    root_bound: self.root_bound.clone(),
+                    layer_service: Arc::clone(&layer.service),
+                    layer_aname: layer.aname,
                     depth: 1,
                     inner: target,
                 }));
@@ -403,17 +757,17 @@ impl RootDirFid {
     async fn resolve_layer_for_service(
         ns_dir: &Self,
         svc: &Arc<dyn Service>,
-        service_aname: &str,
+        aname: &str,
     ) -> Result<Option<(Arc<dyn Fid>, bool)>> {
         if let Some(d) = ns_dir.delegated_fid().await {
             return Ok(Some((d, false)));
         }
         let dst_path = ns_dir.state.lock().await.path.clone();
         for layer in ns_dir.ns.layers_at(&dst_path).await {
-            if Arc::ptr_eq(&layer.service, svc) && layer.service_aname == service_aname {
+            if Arc::ptr_eq(&layer.service, svc) && layer.aname == aname {
                 let fid = layer
                     .service
-                    .attach(&layer.service_aname, &ns_dir.uname, ns_dir.n_uname)
+                    .attach(&layer.aname, &ns_dir.uname, ns_dir.n_uname)
                     .await?;
                 return Ok(Some((fid, true)));
             }
@@ -440,7 +794,7 @@ impl RootDirFid {
         for layer in self.ns.layers_at(&src_path).await {
             let src_fid = layer
                 .service
-                .attach(&layer.service_aname, &self.uname, self.n_uname)
+                .attach(&layer.aname, &self.uname, self.n_uname)
                 .await?;
             let probe = src_fid.walk(&[old_name.to_owned()]).await;
             let found = if let Ok((_, Some(target))) = probe {
@@ -455,12 +809,7 @@ impl RootDirFid {
             }
 
             let res = if let Some(dst_root) = new_dir.as_any().downcast_ref::<Self>() {
-                match Self::resolve_layer_for_service(
-                    dst_root,
-                    &layer.service,
-                    &layer.service_aname,
-                )
-                .await
+                match Self::resolve_layer_for_service(dst_root, &layer.service, &layer.aname).await
                 {
                     Ok(Some((dst_fid, attached_here))) => {
                         let out = src_fid
@@ -511,6 +860,7 @@ impl Fid for RootDirFid {
             ns: Arc::clone(&self.ns),
             uname: self.uname.clone(),
             n_uname: self.n_uname,
+            root_bound: self.root_bound.clone(),
             state: Mutex::new(NsDirState {
                 path,
                 open: None,
@@ -551,8 +901,12 @@ impl Fid for RootDirFid {
                     return Ok((qids, Some(step)));
                 }
                 let Ok((mut sub_qids, sub_dest)) = step.walk(rest).await else {
+                    let _ = step.clunk().await;
                     return Ok((qids, None));
                 };
+                if sub_dest.is_some() {
+                    let _ = step.clunk().await;
+                }
                 qids.append(&mut sub_qids);
                 return Ok((qids, sub_dest));
             }
@@ -587,30 +941,36 @@ impl Fid for RootDirFid {
             return d.create(name, flags, perm, dm_bits, extension).await;
         }
         let dir_path = self.state.lock().await.path.clone();
+        let mut last_err = None;
         for layer in self.ns.layers_at(&dir_path).await {
-            if layer.create {
-                let fid = layer
-                    .service
-                    .attach(&layer.service_aname, &self.uname, self.n_uname)
-                    .await?;
-                match fid.create(name, flags, perm, dm_bits, extension).await {
-                    Ok(res) => {
-                        let mut g = self.state.lock().await;
-                        g.delegated = Some(fid);
-                        g.open = Some(flags);
-                        drop(g);
-                        return Ok(res);
+            if !layer.create {
+                continue;
+            }
+            let fid = layer
+                .service
+                .attach(&layer.aname, &self.uname, self.n_uname)
+                .await?;
+            match fid.create(name, flags, perm, dm_bits, extension).await {
+                Ok(res) => {
+                    let mut g = self.state.lock().await;
+                    g.delegated = Some(fid);
+                    g.open = Some(flags);
+                    drop(g);
+                    return Ok(res);
+                }
+                Err(err) => {
+                    let _ = fid.clunk().await;
+                    if err.is_declined() {
+                        last_err = Some(err);
+                        continue;
                     }
-                    Err(err) => {
-                        let _ = fid.clunk().await;
-                        return Err(err);
-                    }
+                    return Err(err);
                 }
             }
         }
-        Err(Error::read_only(
-            "namespace directory does not allow direct creation",
-        ))
+        Err(last_err.unwrap_or_else(|| {
+            Error::read_only("namespace directory does not allow direct creation")
+        }))
     }
 
     async fn read(&self, offset: u64, count: u32) -> Result<Bytes> {
@@ -656,7 +1016,7 @@ impl Fid for RootDirFid {
             return d.stat().await;
         }
         let path = self.state.lock().await.path.clone();
-        let name = if path == "/" {
+        let name = if path == "/" || path == self.root_bound {
             "/".to_owned()
         } else {
             path.rsplit('/').next().unwrap_or(&path).to_owned()
@@ -686,30 +1046,39 @@ impl Fid for RootDirFid {
 
         for (name, layers) in self.ns.visible_child_mounts(&dir_path).await {
             seen.insert(name.clone());
-            let qid = if let Some(first) = layers.first() {
-                if let Ok(attached) = first
+            let mut st = Stat::new(
+                name.clone(),
+                self.ns.synthetic_dir_qid(&join_ns_path(&dir_path, &name)),
+                0o755,
+                0,
+            );
+            if let Some(first) = layers.first()
+                && let Ok(attached) = first
                     .service
-                    .attach(&first.service_aname, &self.uname, self.n_uname)
+                    .attach(&first.aname, &self.uname, self.n_uname)
                     .await
-                {
-                    let q = attached.qid();
-                    let _ = attached.clunk().await;
-                    q
+            {
+                if let Ok(mut inner_st) = attached.stat().await {
+                    inner_st.name.clone_from(&name);
+                    if !first.create && !inner_st.qid.qtype.is_dir() {
+                        inner_st.perm &= !0o222;
+                    }
+                    st = inner_st;
                 } else {
-                    self.ns.synthetic_dir_qid(&join_ns_path(&dir_path, &name))
+                    st.qid = attached.qid();
                 }
-            } else {
-                self.ns.synthetic_dir_qid(&join_ns_path(&dir_path, &name))
-            };
-            out.push(Stat::new(name, qid, 0o755, 0));
+                let _ = attached.clunk().await;
+            }
+            out.push(st);
         }
 
         for layer in self.ns.layers_at(&dir_path).await {
             if let Ok(attached) = layer
                 .service
-                .attach(&layer.service_aname, &self.uname, self.n_uname)
+                .attach(&layer.aname, &self.uname, self.n_uname)
                 .await
             {
+                let _ = attached.open(OpenFlags::read_only()).await;
                 if let Ok(entries) = attached.readdir().await {
                     for entry in entries {
                         if seen.insert(entry.name.clone()) {
@@ -730,18 +1099,31 @@ impl Fid for RootDirFid {
             return d.mkdir(name, perm).await;
         }
         let dir_path = self.state.lock().await.path.clone();
+        let mut last_err = None;
         for layer in self.ns.layers_at(&dir_path).await {
-            if layer.create {
-                let fid = layer
-                    .service
-                    .attach(&layer.service_aname, &self.uname, self.n_uname)
-                    .await?;
-                let res = fid.mkdir(name, perm).await;
-                let _ = fid.clunk().await;
-                return res;
+            if !layer.create {
+                continue;
+            }
+            let fid = layer
+                .service
+                .attach(&layer.aname, &self.uname, self.n_uname)
+                .await?;
+            match fid.mkdir(name, perm).await {
+                Ok(q) => {
+                    let _ = fid.clunk().await;
+                    return Ok(q);
+                }
+                Err(err) => {
+                    let _ = fid.clunk().await;
+                    if err.is_declined() {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
         }
-        Err(Error::read_only("cannot mkdir in namespace root"))
+        Err(last_err.unwrap_or_else(|| Error::read_only("cannot mkdir in namespace root")))
     }
 
     async fn symlink(&self, name: &str, target: &str) -> Result<Qid> {
@@ -753,7 +1135,7 @@ impl Fid for RootDirFid {
             if layer.create {
                 let fid = layer
                     .service
-                    .attach(&layer.service_aname, &self.uname, self.n_uname)
+                    .attach(&layer.aname, &self.uname, self.n_uname)
                     .await?;
                 let res = fid.symlink(name, target).await;
                 let _ = fid.clunk().await;
@@ -769,17 +1151,30 @@ impl Fid for RootDirFid {
         }
         let dir_path = self.state.lock().await.path.clone();
         for layer in self.ns.layers_at(&dir_path).await {
-            if layer.create {
-                let fid = layer
-                    .service
-                    .attach(&layer.service_aname, &self.uname, self.n_uname)
-                    .await?;
-                let res = fid.unlink_at(name, is_dir).await;
+            let fid = layer
+                .service
+                .attach(&layer.aname, &self.uname, self.n_uname)
+                .await?;
+            let probe = fid.walk(&[name.to_owned()]).await;
+            let exists = if let Ok((_, Some(t))) = probe {
+                let _ = t.clunk().await;
+                true
+            } else {
+                false
+            };
+            if !exists {
                 let _ = fid.clunk().await;
-                return res;
+                continue;
             }
+            if !layer.create {
+                let _ = fid.clunk().await;
+                return Err(Error::read_only("read-only mount layer"));
+            }
+            let res = fid.unlink_at(name, is_dir).await;
+            let _ = fid.clunk().await;
+            return res;
         }
-        Err(Error::read_only("cannot unlink in namespace root"))
+        Err(Error::not_found(format!("missing {name}")))
     }
 
     async fn rename_at(&self, old_name: &str, new_dir: &dyn Fid, new_name: &str) -> Result<()> {
@@ -798,13 +1193,14 @@ impl Fid for RootDirFid {
     }
 }
 
-/// Wrapper inside a mounted sub-service that handles `..` back out to `Namespace` at depth 0,
-/// while delegating all inside-mount calls straight to the underlying service's `Fid`.
 struct MountedSubtreeFid {
     ns: Arc<NamespaceInner>,
     uname: String,
     n_uname: Option<u32>,
     mount_path: String,
+    root_bound: String,
+    layer_service: Arc<dyn Service>,
+    layer_aname: String,
     depth: usize,
     inner: Arc<dyn Fid>,
 }
@@ -823,7 +1219,7 @@ impl MountedSubtreeFid {
         for layer in dst_root.ns.layers_at(&dst_path).await {
             let cand_fid = layer
                 .service
-                .attach(&layer.service_aname, &dst_root.uname, dst_root.n_uname)
+                .attach(&layer.aname, &dst_root.uname, dst_root.n_uname)
                 .await?;
             let res = self
                 .inner
@@ -831,11 +1227,37 @@ impl MountedSubtreeFid {
                 .await;
             let _ = cand_fid.clunk().await;
             if let Err(ref e) = res
-                && e.errno == Errno::Exdev
+                && e.errno == crate::error::Errno::Exdev
             {
                 continue;
             }
             return res;
+        }
+        Err(Error::cross_dev())
+    }
+
+    async fn rename_to_union_dir(
+        &self,
+        old_name: &str,
+        dst_union: &UnionDirFid,
+        new_name: &str,
+    ) -> Result<()> {
+        for cand in dst_union.union_service().layers() {
+            if Arc::ptr_eq(&cand.service, &self.layer_service) && cand.aname == self.layer_aname {
+                let dst_fid = walk_layer(
+                    cand,
+                    dst_union.rel_segments(),
+                    dst_union.uname(),
+                    dst_union.n_uname(),
+                )
+                .await?;
+                let res = self
+                    .inner
+                    .rename_at(old_name, dst_fid.as_ref(), new_name)
+                    .await;
+                let _ = dst_fid.clunk().await;
+                return res;
+            }
         }
         Err(Error::cross_dev())
     }
@@ -854,6 +1276,9 @@ impl Fid for MountedSubtreeFid {
             uname: self.uname.clone(),
             n_uname: self.n_uname,
             mount_path: self.mount_path.clone(),
+            root_bound: self.root_bound.clone(),
+            layer_service: Arc::clone(&self.layer_service),
+            layer_aname: self.layer_aname.clone(),
             depth: self.depth,
             inner: cloned,
         }))
@@ -865,11 +1290,15 @@ impl Fid for MountedSubtreeFid {
             return Ok((Vec::new(), Some(clone)));
         }
 
-        if self.depth == 0 && wnames.first().is_some_and(|w| w == "..") {
+        if self.depth == 0
+            && wnames.first().is_some_and(|w| w == "..")
+            && self.mount_path != self.root_bound
+        {
             let up_dir: Arc<dyn Fid> = Arc::new(RootDirFid {
                 ns: Arc::clone(&self.ns),
                 uname: self.uname.clone(),
                 n_uname: self.n_uname,
+                root_bound: self.root_bound.clone(),
                 state: Mutex::new(NsDirState {
                     path: parent_path(&self.mount_path).to_owned(),
                     open: None,
@@ -888,6 +1317,7 @@ impl Fid for MountedSubtreeFid {
             qids.append(&mut rest_qids);
             return Ok((qids, dest));
         }
+
         if self.depth == 1
             && wnames.first().is_some_and(|w| w == "..")
             && self.ns.layers_at(&self.mount_path).await.len() > 1
@@ -896,6 +1326,7 @@ impl Fid for MountedSubtreeFid {
                 ns: Arc::clone(&self.ns),
                 uname: self.uname.clone(),
                 n_uname: self.n_uname,
+                root_bound: self.root_bound.clone(),
                 state: Mutex::new(NsDirState {
                     path: self.mount_path.clone(),
                     open: None,
@@ -930,6 +1361,9 @@ impl Fid for MountedSubtreeFid {
                 uname: self.uname.clone(),
                 n_uname: self.n_uname,
                 mount_path: self.mount_path.clone(),
+                root_bound: self.root_bound.clone(),
+                layer_service: Arc::clone(&self.layer_service),
+                layer_aname: self.layer_aname.clone(),
                 depth: new_depth,
                 inner,
             });
@@ -1012,11 +1446,12 @@ impl Fid for MountedSubtreeFid {
         if let Some(dst_root) = new_dir.as_any().downcast_ref::<RootDirFid>() {
             return self.rename_to_root_dir(old_name, dst_root, new_name).await;
         }
-        let target_inner = new_dir
-            .as_any()
-            .downcast_ref::<Self>()
-            .map_or(new_dir, |m| m.inner.as_ref());
-        self.inner.rename_at(old_name, target_inner, new_name).await
+        if let Some(dst_union) = new_dir.as_any().downcast_ref::<UnionDirFid>() {
+            return self
+                .rename_to_union_dir(old_name, dst_union, new_name)
+                .await;
+        }
+        self.inner.rename_at(old_name, new_dir, new_name).await
     }
 
     async fn fsync(&self) -> Result<()> {

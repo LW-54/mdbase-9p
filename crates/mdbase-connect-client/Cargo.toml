@@ -13,6 +13,7 @@ ws-relay = ["dep:tokio-tungstenite", "dep:futures-util", "dep:url", "tokio/net",
 native-oauth = ["dep:reqwest", "dep:url", "dep:time", "tokio/net", "tokio/io-util", "tokio/fs"]
 
 [dependencies]
+mdbn-core.workspace = true
 mdbn-wire.workspace = true
 mdbn-noise.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }

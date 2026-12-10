@@ -108,6 +108,34 @@
                 ];
                 text = ''
                   set -euo pipefail
+                  extra_args=()
+                  while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                      --init-9p)
+                        extra_args+=(--init-9p)
+                        shift
+                        ;;
+                      --namespace)
+                        if [ "$#" -lt 2 ]; then
+                          echo "mdbase-mount: --namespace requires a path" >&2
+                          exit 2
+                        fi
+                        extra_args+=(--namespace "$2")
+                        shift 2
+                        ;;
+                      --srv)
+                        if [ "$#" -lt 2 ]; then
+                          echo "mdbase-mount: --srv requires <name>=<addr>" >&2
+                          exit 2
+                        fi
+                        extra_args+=(--srv "$2")
+                        shift 2
+                        ;;
+                      *)
+                        break
+                        ;;
+                    esac
+                  done
                   target="''${1:-}"
                   mnt="''${2:-/tmp/mdbase-mnt}"
                   user_tag="''${USER:-user}"
@@ -136,6 +164,9 @@
                     serve_args+=(--mock)
                   elif [ -n "$target" ]; then
                     serve_args+=("$target")
+                  fi
+                  if [ "''${#extra_args[@]}" -gt 0 ]; then
+                    serve_args+=("''${extra_args[@]}")
                   fi
                   serve_args+=(--unix "$sock")
 
@@ -170,14 +201,18 @@
 
                   echo ""
                   echo "Mounted $mnt (pid $srv_pid, log $log)"
-                  echo "Status:"
-                  jq . "$mnt/.mdbase/status" || cat "$mnt/.mdbase/status"
+                  if [ -f "$mnt/n/mdbase/status" ]; then
+                    echo "Status:"
+                    jq . "$mnt/n/mdbase/status" || cat "$mnt/n/mdbase/status"
+                  fi
                   echo ""
                   echo "Next:"
-                  echo "  yazi $mnt/raw       # browse & edit collection files"
+                  echo "  yazi $mnt           # browse /raw, /inline, /q, /views, /n/mdbase, /srv"
+                  echo "  yazi $mnt/inline    # edit body-only notes with live <{ ... }> CEL spans"
+                  echo "  cat $mnt/ns         # view active Plan 9 mount table (write to $mnt/ctl)"
                   echo "  mdbase-events       # stream live /.fs/events changes"
+                  echo "  mdbase-status       # inspect /ns and /n/mdbase/{status,errors,rejected,holds}"
                   echo "  mdbase-logs         # tail live sync logs"
-                  echo "  mdbase-status       # inspect /.mdbase/status, errors, rejected, holds"
                   echo "  mdbase-umount       # unmount and stop mdbase-9p"
                 '';
               };
@@ -223,28 +258,37 @@
                 text = ''
                   set -euo pipefail
                   mnt="''${1:-/tmp/mdbase-mnt}"
-                  if [ ! -f "$mnt/.mdbase/status" ]; then
-                    echo "Not mounted at $mnt (missing $mnt/.mdbase/status). Run: mdbase-mount [collection]" >&2
+                  if [ ! -f "$mnt/ns" ] && [ ! -f "$mnt/n/mdbase/status" ]; then
+                    echo "Not mounted at $mnt (missing $mnt/ns and $mnt/n/mdbase/status). Run: mdbase-mount [--init-9p] [collection]" >&2
                     exit 1
                   fi
-                  echo "=== $mnt/.mdbase/status ==="
-                  jq . "$mnt/.mdbase/status" || cat "$mnt/.mdbase/status"
-                  echo ""
-                  echo "=== $mnt/.mdbase/errors ==="
-                  if [ -s "$mnt/.mdbase/errors" ]; then
-                    cat "$mnt/.mdbase/errors"
+                  if [ -f "$mnt/ns" ]; then
+                    echo "=== $mnt/ns ==="
+                    cat "$mnt/ns"
+                    echo ""
+                  fi
+                  if [ -f "$mnt/n/mdbase/status" ]; then
+                    echo "=== $mnt/n/mdbase/status ==="
+                    jq . "$mnt/n/mdbase/status" || cat "$mnt/n/mdbase/status"
+                    echo ""
+                    echo "=== $mnt/n/mdbase/errors ==="
+                    if [ -s "$mnt/n/mdbase/errors" ]; then
+                      cat "$mnt/n/mdbase/errors"
+                    else
+                      echo "(no errors)"
+                    fi
+                    if [ -d "$mnt/n/mdbase/rejected" ] && [ -n "$(ls -A "$mnt/n/mdbase/rejected" 2>/dev/null)" ]; then
+                      echo ""
+                      echo "=== $mnt/n/mdbase/rejected ==="
+                      ls -la "$mnt/n/mdbase/rejected"
+                    fi
+                    if [ -d "$mnt/n/mdbase/holds" ] && [ -n "$(ls -A "$mnt/n/mdbase/holds" 2>/dev/null)" ]; then
+                      echo ""
+                      echo "=== $mnt/n/mdbase/holds ==="
+                      ls -la "$mnt/n/mdbase/holds"
+                    fi
                   else
-                    echo "(no errors)"
-                  fi
-                  if [ -d "$mnt/.mdbase/rejected" ] && [ -n "$(ls -A "$mnt/.mdbase/rejected" 2>/dev/null)" ]; then
-                    echo ""
-                    echo "=== $mnt/.mdbase/rejected ==="
-                    ls -la "$mnt/.mdbase/rejected"
-                  fi
-                  if [ -d "$mnt/.mdbase/holds" ] && [ -n "$(ls -A "$mnt/.mdbase/holds" 2>/dev/null)" ]; then
-                    echo ""
-                    echo "=== $mnt/.mdbase/holds ==="
-                    ls -la "$mnt/.mdbase/holds"
+                    echo "(note: /n/mdbase is not mounted in current namespace)"
                   fi
                 '';
               };
@@ -298,13 +342,16 @@
 mdbase-9p test shell ready (includes mdbase-9p, yazi, jq, rg, fd).
 
 Quick start:
-  mdbase-9p collections                 # list connected collections
-  mdbase-mount [alias|--mock] [dir]     # serve + mount 9P (default dir: /tmp/mdbase-mnt)
-  yazi /tmp/mdbase-mnt/raw              # browse, edit, rename, create, delete notes
-  mdbase-events                         # stream live /.fs/events 9p-dotfs changes
-  mdbase-status                         # inspect /.mdbase/status, errors, rejected, holds
-  mdbase-logs                           # watch live sync logs
-  mdbase-umount                         # unmount and stop mdbase-9p
+  mdbase-9p collections                                # list connected collections
+  mdbase-9p init [alias|--mock]                        # seed starter _9p/* Plan 9 files
+  mdbase-mount [--init-9p] [alias|--mock] [dir]        # serve + mount 9P (default: /tmp/mdbase-mnt)
+  yazi /tmp/mdbase-mnt                                 # browse /raw, /inline, /q, /views, /n/mdbase, /srv
+  yazi /tmp/mdbase-mnt/inline                          # edit body-only notes with <{ ... }> CEL spans
+  cat /tmp/mdbase-mnt/ns                               # inspect active Plan 9 mounts
+  mdbase-events                                        # stream live /.fs/events 9p-dotfs changes
+  mdbase-status                                        # inspect /ns and /n/mdbase/{status,errors,rejected,holds}
+  mdbase-logs                                          # watch live sync logs
+  mdbase-umount                                        # unmount and stop mdbase-9p
 EOF
               '';
             };

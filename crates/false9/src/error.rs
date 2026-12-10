@@ -98,6 +98,7 @@ impl Errno {
 pub struct Error {
     pub errno: Errno,
     pub message: String,
+    pub declined: bool,
 }
 
 impl fmt::Display for Error {
@@ -115,7 +116,23 @@ impl Error {
         } else {
             msg
         };
-        Self { errno, message }
+        Self {
+            errno,
+            message,
+            declined: false,
+        }
+    }
+
+    #[must_use]
+    pub fn declined(msg: impl Into<String>) -> Self {
+        let mut err = Self::new(Errno::Eperm, msg);
+        err.declined = true;
+        err
+    }
+
+    #[must_use]
+    pub const fn is_declined(&self) -> bool {
+        self.declined
     }
 
     #[must_use]

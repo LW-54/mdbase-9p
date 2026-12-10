@@ -25,16 +25,20 @@ use mdbase_connect_client::types::{
     WaitFor, new_uuid_v7,
 };
 use mdbn_core::StateView;
+use mdbn_core::doc::{Document as CoreDocument, RecordFormat};
 use mdbn_core::ids::{RecordId, Uuid as CoreUuid};
 use mdbn_core::plan::Effect;
 use mdbn_core::state::MemState;
 use mdbn_core::types::Catalog;
+use mdbn_core::value::{Map as CoreMap, Number as CoreNumber, Value as CoreValue};
+use mdbn_core::writer::{self as core_writer, Change as CoreWriteChange};
 use serde::Serialize;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::error::{VfsError, VfsResult};
+use crate::staging::StagingTable;
 
 /// Maximum size of the in-memory LRU blob cache (64 MiB).
 pub const MAX_BLOB_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -594,7 +598,9 @@ impl StoreState {
         }
     }
 
-    fn has_dir(&self, dir: &str) -> bool {
+    /// Check whether `dir` is root or a known real or virtual directory.
+    #[must_use]
+    pub fn has_dir(&self, dir: &str) -> bool {
         if dir.is_empty() || self.virtual_dirs.contains(dir) {
             return true;
         }
@@ -610,6 +616,12 @@ impl StoreState {
         let prefix = format!("{dir}/");
         !self.entries.keys().any(|p| p.starts_with(&prefix))
             && !self.virtual_dirs.iter().any(|d| d.starts_with(&prefix))
+    }
+
+    /// Return current monotonic version for `dir`.
+    #[must_use]
+    pub fn dir_version(&self, dir: &str) -> u64 {
+        self.dir_meta.get(dir).map_or(1, |m| m.version)
     }
 
     fn dir_meta_or_init(&mut self, dir: &str) -> DirMeta {
@@ -713,6 +725,7 @@ pub struct CollectionStore {
     client: Arc<CollectionClient>,
     state: RwLock<StoreState>,
     sync_mutex: Mutex<()>,
+    staging: Arc<StagingTable>,
     raw_event_log: Arc<EventLog>,
     root_event_log: Arc<EventLog>,
     change_tx: broadcast::Sender<u64>,
@@ -729,6 +742,7 @@ impl CollectionStore {
             client,
             state: RwLock::new(StoreState::new(collection_id)),
             sync_mutex: Mutex::new(()),
+            staging: Arc::new(StagingTable::new("mdbase-raw")),
             raw_event_log: Arc::new(EventLog::new(EVENT_LOG_CAPACITY)),
             root_event_log: Arc::new(EventLog::new(EVENT_LOG_CAPACITY)),
             change_tx,
@@ -739,6 +753,12 @@ impl CollectionStore {
     #[must_use]
     pub const fn client(&self) -> &Arc<CollectionClient> {
         &self.client
+    }
+
+    /// Borrow the shared Plan 9 `DMTMP` staging table for `/raw` facets.
+    #[must_use]
+    pub const fn staging(&self) -> &Arc<StagingTable> {
+        &self.staging
     }
 
     /// Borrow the `EventLog` scoped to `/raw` (`"/"`-prefixed paths relative to `/raw`).
@@ -1224,8 +1244,8 @@ impl CollectionStore {
                 if st.apply_remove_entry(norm).is_some() {
                     st.touch_parent_dir(norm, now_epoch_sec());
                     st.prune_orphan_dir_meta();
-                    drop(st);
                     self.push_del_event(&to_dotfs_path(norm), None);
+                    drop(st);
                     return Ok(true);
                 }
                 drop(st);
@@ -1891,6 +1911,79 @@ impl CollectionStore {
         (seq, rows)
     }
 
+    /// Atomically snapshot a filtered facet of `/raw` entries into `9p-dotfs` [`IndexEntry`] rows
+    /// under a single store lock so `seq` and all entries are point-in-time consistent.
+    pub async fn dotfs_snapshot_facet<F>(
+        &self,
+        include_all_dirs: bool,
+        facet: Option<RecordFacet>,
+        belongs: F,
+    ) -> (u64, Vec<IndexEntry>)
+    where
+        F: Fn(&RawEntryKind, &str, &mdbn_core::types::Catalog) -> bool,
+    {
+        let mut st = self.state.write().await;
+        let seq = self.raw_event_log.current_seq();
+        let cat = st.mem_state.catalog();
+
+        let mut dirs = BTreeSet::new();
+        dirs.insert(String::new());
+        if include_all_dirs {
+            for path in st.entries.keys() {
+                let mut cur = rel_parent(path);
+                while !cur.is_empty() {
+                    dirs.insert(cur.to_owned());
+                    cur = rel_parent(cur);
+                }
+            }
+            for vdir in &st.virtual_dirs {
+                let mut cur = vdir.as_str();
+                while !cur.is_empty() {
+                    dirs.insert(cur.to_owned());
+                    cur = rel_parent(cur);
+                }
+            }
+        }
+
+        let mut file_rows = Vec::new();
+        for (path, entry) in &st.entries {
+            if !belongs(&entry.kind, path, &cat) {
+                continue;
+            }
+            if !include_all_dirs {
+                let mut cur = rel_parent(path);
+                while !cur.is_empty() {
+                    dirs.insert(cur.to_owned());
+                    cur = rel_parent(cur);
+                }
+            }
+            let truncated = st.pending_truncates.contains(path);
+            let mut idx = entry.to_index_entry(truncated);
+            if let Some(f) = facet
+                && f != RecordFacet::Source
+                && !truncated
+                && let RawEntryKind::Record { source, .. } = &entry.kind
+            {
+                let slice = slice_record_facet(path, source.as_ref(), f);
+                let out_bytes = slice.as_bytes();
+                idx.length = u64::try_from(out_bytes.len()).unwrap_or(u64::MAX);
+                idx.hash = Some(b3_hash(out_bytes));
+            }
+            file_rows.push(idx);
+        }
+
+        let mut rows = Vec::with_capacity(dirs.len().saturating_add(file_rows.len()));
+        for dir in dirs {
+            let meta = st.dir_meta_or_init(&dir);
+            rows.push(meta.to_index_entry(&dir));
+        }
+        drop(st);
+
+        rows.extend(file_rows);
+        rows.sort_by(|a, b| compare_paths(&a.path, &b.path));
+        (seq, rows)
+    }
+
     /// Look up one `"/"`-prefixed path for `DotFsBackend::stat_entry`.
     pub async fn dotfs_stat_entry(&self, dotfs_path: &str) -> Option<IndexEntry> {
         let rel = dotfs_path.trim_matches('/');
@@ -2409,6 +2502,280 @@ impl CollectionStore {
             .map_err(VfsError::from_client)?;
         check_receipts(&receipts)?;
         Ok(receipts)
+    }
+
+    /// Submit structured replica mutations, immediately synchronize touched records
+    /// into local [`StoreState`], emit `9p-dotfs` events, and broadcast change seqs.
+    ///
+    /// # Errors
+    /// Returns [`VfsError`] if remote submission or fallback sync fails.
+    pub async fn submit_mutation_ops(&self, ops: Vec<Op>) -> VfsResult<Vec<Receipt>> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needs_sync = ops
+            .iter()
+            .any(|op| !matches!(op, Op::Create(_) | Op::Update(_) | Op::Document(_)));
+        let receipts = self.submit_ops(ops).await?;
+        let (applied_count, last_seq) = self.apply_receipt_records(&receipts).await;
+        if let Some(seq) = last_seq {
+            let _ = self.change_tx.send(seq);
+        }
+        if needs_sync || applied_count == 0 {
+            let _ = self.sync_once().await?;
+        }
+        Ok(receipts)
+    }
+
+    async fn apply_receipt_records(&self, receipts: &[Receipt]) -> (usize, Option<u64>) {
+        let now_sec = now_epoch_sec();
+        let mut applied = 0_usize;
+        let mut last_seq = None;
+        let mut st = self.state.write().await;
+
+        for rv in receipts.iter().filter_map(|r| r.records.as_ref()).flatten() {
+            let Ok(norm) = normalize_rel_path(&rv.path) else {
+                continue;
+            };
+            let Some(ref doc_text) = rv.document else {
+                continue;
+            };
+            let old_path = st.entries.iter().find_map(|(p, e)| match e.kind {
+                RawEntryKind::Record { remote_id, .. } if remote_id == rv.id => Some(p.clone()),
+                _ => None,
+            });
+            let (old_flags, old_mode) = old_path
+                .as_ref()
+                .and_then(|prev_path| st.entries.get(prev_path))
+                .map_or_else(
+                    || (Flags::empty(), 0o644_u32),
+                    |prev| (prev.flags.clone(), prev.mode),
+                );
+            if let Some(ref prev_path) = old_path
+                && prev_path != &norm
+            {
+                let _ = st.apply_remove_entry(prev_path);
+                let _ = self.push_del_event(&to_dotfs_path(prev_path), None);
+                st.touch_parent_dir(prev_path, now_sec);
+            }
+
+            let eff_bytes = Bytes::copy_from_slice(doc_text.as_bytes());
+            let rid = CoreUuid(rv.id.0);
+            let b3 = b3_hash(&eff_bytes);
+            let size = u64::try_from(eff_bytes.len()).unwrap_or(u64::MAX);
+            let mtime_sec = rv.mtime.map_or(now_sec, ms_to_sec);
+
+            st.pending_empty_creates.remove(&norm);
+            st.pending_truncates.remove(&norm);
+            st.diagnostics.clear_rejection_for_path(&norm);
+            st.mem_state.insert_record(rid, &norm, doc_text);
+            st.content_by_b3.put(b3.clone(), eff_bytes);
+            st.ensure_parent_dirs(
+                &norm,
+                mtime_sec,
+                &self.raw_event_log,
+                &self.root_event_log,
+                true,
+            );
+            st.touch_parent_dir(&norm, mtime_sec);
+            let mut entry = RawEntry {
+                path: norm.clone(),
+                kind: RawEntryKind::Record {
+                    record_id: rid,
+                    remote_id: rv.id,
+                    revision: rv.revision,
+                    source: Arc::from(doc_text.as_str()),
+                },
+                version: 1,
+                mode: old_mode,
+                b3,
+                size,
+                mtime_sec,
+                flags: old_flags,
+            };
+            let seq = self.push_put_event(&mut entry, None);
+            entry.version = seq;
+            st.entries.insert(norm, entry);
+            applied = applied.saturating_add(1);
+            last_seq = Some(seq);
+        }
+        st.prune_orphan_dir_meta();
+        drop(st);
+        (applied, last_seq)
+    }
+
+    /// Look up record metadata `(remote_id, revision, source)` by relative `path`.
+    pub async fn record_meta_at(&self, path: &str) -> Option<(B16, B32, String)> {
+        let norm = normalize_rel_path(path).ok()?;
+        let st = self.state.read().await;
+        let out = st.entries.get(&norm).and_then(|entry| match &entry.kind {
+            RawEntryKind::Record {
+                remote_id,
+                revision,
+                source,
+                ..
+            } => Some((*remote_id, *revision, source.as_ref().to_owned())),
+            _ => None,
+        });
+        drop(st);
+        out
+    }
+
+    /// Read bytes + metadata for a specific [`RecordFacet`] at `path`.
+    ///
+    /// # Errors
+    /// Returns [`VfsError`] if `path` is missing, is not a record, or fails to read.
+    pub async fn read_record_facet(
+        &self,
+        path: &str,
+        facet: RecordFacet,
+    ) -> VfsResult<(Bytes, RawStatInfo)> {
+        let (bytes, mut info) = self.read_bytes(path).await?;
+        if facet == RecordFacet::Source {
+            return Ok((bytes, info));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| VfsError::InvalidUtf8)?;
+        let slice = slice_record_facet(path, text, facet);
+        let out = Bytes::copy_from_slice(slice.as_bytes());
+        info.b3 = Some(b3_hash(&out));
+        info.size = u64::try_from(out.len()).unwrap_or(u64::MAX);
+        Ok((out, info))
+    }
+
+    /// Compute [`RawStatInfo`] for a path viewed through [`RecordFacet`].
+    ///
+    /// # Errors
+    /// Returns [`VfsError::NotFound`] if the path is missing.
+    pub async fn stat_record_facet(
+        &self,
+        path: &str,
+        facet: RecordFacet,
+    ) -> VfsResult<RawStatInfo> {
+        let mut info = self.stat_path(path).await?;
+        if facet == RecordFacet::Source || info.is_dir {
+            return Ok(info);
+        }
+        let norm = normalize_dir_path(path)?;
+        let st = self.state.read().await;
+        if let Some(entry) = st.entries.get(&norm)
+            && let RawEntryKind::Record { source, .. } = &entry.kind
+        {
+            if st.pending_truncates.contains(&norm) {
+                info.size = 0;
+                info.b3 = Some(b3_hash(&[]));
+            } else {
+                let slice = slice_record_facet(&norm, source.as_ref(), facet);
+                let out_bytes = slice.as_bytes();
+                info.size = u64::try_from(out_bytes.len()).unwrap_or(u64::MAX);
+                info.b3 = Some(b3_hash(out_bytes));
+            }
+        }
+        drop(st);
+        Ok(info)
+    }
+
+    /// Write a record's body while preserving YAML frontmatter and formatting intact.
+    ///
+    /// # Errors
+    /// Returns [`VfsError`] if validation or replica submission fails.
+    pub async fn write_record_body(&self, path: &str, new_body: &str) -> VfsResult<RawStatInfo> {
+        let norm = normalize_rel_path(path)?;
+        if let Some((remote_id, revision, _)) = self.record_meta_at(&norm).await {
+            let op = Op::Update(mdbase_connect_client::types::Update {
+                id: remote_id,
+                patch: None,
+                unset: None,
+                add: None,
+                remove: None,
+                body: Some(Text::Inline(new_body.to_owned())),
+                body_edits: None,
+                body_base: None,
+                body_base_text: None,
+                base: None,
+                if_revision: Some(revision),
+                update_refs: None,
+            });
+            self.submit_mutation_ops(vec![op]).await?;
+            return self.stat_record_facet(&norm, RecordFacet::Body).await;
+        }
+        let doc_text = if new_body.starts_with("---\n") || new_body.starts_with("---\r\n") {
+            format!("---\n---\n{new_body}")
+        } else {
+            new_body.to_owned()
+        };
+        let _ = self.write_file(&norm, None, Bytes::from(doc_text)).await?;
+        self.stat_record_facet(&norm, RecordFacet::Body).await
+    }
+
+    /// Write a record's YAML frontmatter while preserving its body and unmodified entries.
+    ///
+    /// # Errors
+    /// Returns [`VfsError`] if YAML is invalid or replica submission fails.
+    pub async fn write_record_frontmatter(
+        &self,
+        path: &str,
+        new_yaml: &str,
+    ) -> VfsResult<RawStatInfo> {
+        let norm = normalize_rel_path(path)?;
+        let parsed = CoreDocument::parse_at("_fm.base", new_yaml);
+        if let Some(prob) = parsed.problem() {
+            return Err(VfsError::InvalidInput(format!(
+                "invalid frontmatter YAML: {}",
+                prob.reason()
+            )));
+        }
+        if let Some((remote_id, revision, existing_src)) = self.record_meta_at(&norm).await {
+            let old_doc = CoreDocument::parse_at(&norm, &existing_src);
+            let diffs = core_writer::diff(old_doc.frontmatter(), parsed.frontmatter());
+            if diffs.is_empty() {
+                return self
+                    .stat_record_facet(&norm, RecordFacet::Frontmatter)
+                    .await;
+            }
+            let mut patch_entries = Vec::new();
+            let mut unset_keys = Vec::new();
+            for (k, change) in diffs {
+                match change {
+                    CoreWriteChange::Set(val) => {
+                        patch_entries.push((k, core_value_to_wire(&val)));
+                    }
+                    CoreWriteChange::Remove => unset_keys.push(k),
+                    _ => {}
+                }
+            }
+            let op = Op::Update(mdbase_connect_client::types::Update {
+                id: remote_id,
+                patch: (!patch_entries.is_empty())
+                    .then_some(mdbase_connect_client::types::DataMap(patch_entries)),
+                unset: (!unset_keys.is_empty()).then_some(unset_keys),
+                add: None,
+                remove: None,
+                body: None,
+                body_edits: None,
+                body_base: None,
+                body_base_text: None,
+                base: None,
+                if_revision: Some(revision),
+                update_refs: None,
+            });
+            self.submit_mutation_ops(vec![op]).await?;
+            return self
+                .stat_record_facet(&norm, RecordFacet::Frontmatter)
+                .await;
+        }
+        let doc_text = if RecordFormat::for_path(&norm) == RecordFormat::YamlDocument {
+            new_yaml.to_owned()
+        } else {
+            let trimmed = new_yaml.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                "---\n---\n".to_owned()
+            } else {
+                format!("---\n{trimmed}\n---\n")
+            }
+        };
+        let _ = self.write_file(&norm, None, Bytes::from(doc_text)).await?;
+        self.stat_record_facet(&norm, RecordFacet::Frontmatter)
+            .await
     }
 
     /// Create an empty virtual directory at `path`.
@@ -3539,11 +3906,196 @@ pub fn prefix_index_entry(entry: &IndexEntry, mount: &str) -> IndexEntry {
     cloned
 }
 
+/// Facet of a markdown/YAML record exposed under `/n/mdbase/records/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordFacet {
+    /// Complete raw document bytes (`---...---` + body).
+    Source,
+    /// Markdown body bytes only (empty for YAML-only `.base` records).
+    Body,
+    /// Raw YAML frontmatter bytes (without `---` delimiters).
+    Frontmatter,
+}
+
+fn slice_record_facet<'a>(path: &str, source: &'a str, facet: RecordFacet) -> &'a str {
+    match facet {
+        RecordFacet::Source => source,
+        RecordFacet::Body => {
+            if RecordFormat::for_path(path) == RecordFormat::YamlDocument {
+                return "";
+            }
+            let after_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
+            let eol_len = if after_bom.starts_with("---\r\n") {
+                5
+            } else if after_bom.starts_with("---\n") {
+                4
+            } else {
+                return source;
+            };
+            let rest = after_bom.get(eol_len..).unwrap_or("");
+            if let Some(body) = rest.strip_prefix("---\r\n") {
+                return body;
+            }
+            if let Some(body) = rest.strip_prefix("---\n") {
+                return body;
+            }
+            if let Some(pos) = rest.find("\n---\r\n") {
+                return rest.get(pos.saturating_add(6)..).unwrap_or("");
+            }
+            if let Some(pos) = rest.find("\n---\n") {
+                return rest.get(pos.saturating_add(5)..).unwrap_or("");
+            }
+            if rest.ends_with("\n---") || rest == "---" {
+                return "";
+            }
+            source
+        }
+        RecordFacet::Frontmatter => {
+            if RecordFormat::for_path(path) == RecordFormat::YamlDocument {
+                return source.strip_prefix('\u{feff}').unwrap_or(source);
+            }
+            let after_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
+            let eol_len = if after_bom.starts_with("---\r\n") {
+                5
+            } else if after_bom.starts_with("---\n") {
+                4
+            } else {
+                return "";
+            };
+            let rest = after_bom.get(eol_len..).unwrap_or("");
+            if rest.starts_with("---\n") || rest.starts_with("---\r\n") || rest == "---" {
+                return "";
+            }
+            if let Some(pos) = rest.find("\n---\r\n").or_else(|| rest.find("\n---\n")) {
+                return rest.get(..pos.saturating_add(1)).unwrap_or("");
+            }
+            if rest.ends_with("\n---") {
+                let trimmed = rest.strip_suffix("---").unwrap_or("");
+                return trimmed;
+            }
+            ""
+        }
+    }
+}
+
+/// Convert a [`CoreValue`] to [`WireValue`].
+#[must_use]
+pub fn core_value_to_wire(v: &CoreValue) -> WireValue {
+    match v {
+        CoreValue::Null => WireValue::Null,
+        CoreValue::Bool(b) => WireValue::Bool(*b),
+        CoreValue::Int(i) => WireValue::Int(*i),
+        CoreValue::Float(f) => WireValue::Float(*f),
+        CoreValue::Text(s) => WireValue::Text(s.clone()),
+        CoreValue::List(items) => WireValue::List(items.iter().map(core_value_to_wire).collect()),
+        CoreValue::Map(map) => WireValue::Map(
+            map.iter()
+                .map(|(k, val)| (k.to_owned(), core_value_to_wire(val)))
+                .collect(),
+        ),
+    }
+}
+
+/// Convert a [`WireValue`] to [`CoreValue`].
+#[must_use]
+pub fn wire_value_to_core(v: &WireValue) -> CoreValue {
+    match v {
+        WireValue::Null => CoreValue::Null,
+        WireValue::Bool(b) => CoreValue::Bool(*b),
+        WireValue::Int(i) => CoreValue::Int(*i),
+        WireValue::Float(f) => CoreValue::float(*f).unwrap_or(CoreValue::Null),
+        WireValue::Text(s) => CoreValue::Text(s.clone()),
+        WireValue::List(items) => CoreValue::List(items.iter().map(wire_value_to_core).collect()),
+        WireValue::Map(entries) => {
+            let mut m = CoreMap::new();
+            for (k, val) in entries {
+                m.insert(k.clone(), wire_value_to_core(val));
+            }
+            CoreValue::Map(m)
+        }
+    }
+}
+
+/// Convert a `serde_json::Value` to [`CoreValue`].
+#[must_use]
+pub fn json_to_core_value(v: &serde_json::Value) -> CoreValue {
+    match v {
+        serde_json::Value::Null => CoreValue::Null,
+        serde_json::Value::Bool(b) => CoreValue::Bool(*b),
+        serde_json::Value::Number(n) => n.as_i64().map_or_else(
+            || {
+                n.as_f64()
+                    .and_then(CoreValue::float)
+                    .unwrap_or(CoreValue::Null)
+            },
+            CoreValue::Int,
+        ),
+        serde_json::Value::String(s) => CoreValue::Text(s.clone()),
+        serde_json::Value::Array(arr) => {
+            CoreValue::List(arr.iter().map(json_to_core_value).collect())
+        }
+        serde_json::Value::Object(obj) => {
+            let mut m = CoreMap::new();
+            for (k, val) in obj {
+                m.insert(k.clone(), json_to_core_value(val));
+            }
+            CoreValue::Map(m)
+        }
+    }
+}
+
+/// Convert a [`CoreValue`] to `serde_json::Value`.
+#[must_use]
+pub fn core_value_to_json(v: &CoreValue) -> serde_json::Value {
+    match v {
+        CoreValue::Null => serde_json::Value::Null,
+        CoreValue::Bool(b) => serde_json::Value::Bool(*b),
+        CoreValue::Int(i) => serde_json::Value::Number((*i).into()),
+        CoreValue::Float(f) => serde_json::Number::from_f64(*f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        CoreValue::Text(s) => serde_json::Value::String(s.clone()),
+        CoreValue::List(items) => {
+            serde_json::Value::Array(items.iter().map(core_value_to_json).collect())
+        }
+        CoreValue::Map(map) => {
+            let mut m = serde_json::Map::new();
+            for (k, val) in map.iter() {
+                m.insert(k.to_owned(), core_value_to_json(val));
+            }
+            serde_json::Value::Object(m)
+        }
+    }
+}
+
+/// Convert a [`CoreMap`] to `serde_json::Value`.
+#[must_use]
+pub fn core_map_to_json(map: &CoreMap) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    for (k, val) in map.iter() {
+        obj.insert(k.to_owned(), core_value_to_json(val));
+    }
+    serde_json::Value::Object(obj)
+}
+
+/// Convert a [`CoreNumber`] to `serde_json::Value`.
+#[must_use]
+pub fn core_number_to_json(n: CoreNumber) -> serde_json::Value {
+    match n {
+        CoreNumber::Int(i) => serde_json::Value::Number(i.into()),
+        CoreNumber::Float(f) => serde_json::Number::from_f64(f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+    }
+}
+
 fn rel_parent(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(p, _)| p)
 }
 
-fn normalize_rel_path(path: &str) -> VfsResult<String> {
+/// Normalize a non-empty path relative to the collection root.
+///
+/// # Errors
+/// Returns [`VfsError::InvalidPath`] when the normalized path is empty or invalid.
+pub fn normalize_rel_path(path: &str) -> VfsResult<String> {
     let norm = normalize_dir_path(path)?;
     if norm.is_empty() {
         return Err(VfsError::InvalidPath("path cannot be empty".to_owned()));

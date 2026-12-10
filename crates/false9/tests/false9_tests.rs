@@ -299,3 +299,179 @@ async fn namespace_union_rename_at() {
         .unwrap_err();
     assert_eq!(err.errno, false9::Errno::Exdev);
 }
+
+struct MockHoleEval;
+
+#[async_trait::async_trait]
+impl false9::HoleEvaluator for MockHoleEval {
+    async fn eval_hole(&self, expr: &str) -> false9::Result<false9::HoleEval> {
+        let trimmed = expr.trim();
+        let (val, editable) = match trimmed {
+            "status" => ("open", true),
+            "owner" => ("Alice", true),
+            "empty_tag" => ("", true),
+            "1 + 2" => ("3", false),
+            _ => ("unknown", false),
+        };
+        Ok(false9::HoleEval {
+            rendered: val.to_owned(),
+            editable,
+        })
+    }
+}
+
+#[tokio::test]
+async fn namespace_script_srv_ctl_dot_include_and_unmount_retention() {
+    use std::collections::BTreeMap;
+
+    let store = RamFs::new("store");
+    let root_store = store.attach("", "u", None).await.unwrap();
+    root_store.mkdir("records", 0o755).await.unwrap();
+    root_store.mkdir("files", 0o755).await.unwrap();
+    root_store.mkdir("_ns", 0o755).await.unwrap();
+    let rec_dir = walk_path(root_store.as_ref(), &["records"]).await.unwrap();
+    rec_dir
+        .create("note.md", OpenFlags::read_write(), 0o644, 0, None)
+        .await
+        .unwrap();
+    rec_dir.write(0, b"hello note\n").await.unwrap();
+    rec_dir.clunk().await.unwrap();
+
+    let file_dir = walk_path(root_store.as_ref(), &["files"]).await.unwrap();
+    file_dir
+        .create("logo.png", OpenFlags::read_write(), 0o644, 0, None)
+        .await
+        .unwrap();
+    file_dir.write(0, b"PNGDATA").await.unwrap();
+    file_dir.clunk().await.unwrap();
+
+    let ns_dir = walk_path(root_store.as_ref(), &["_ns"]).await.unwrap();
+    ns_dir
+        .create("raw", OpenFlags::read_write(), 0o644, 0, None)
+        .await
+        .unwrap();
+    ns_dir
+        .write(
+            0,
+            b"bind -c /n/store/records /raw\nbind -ac /n/store/files /raw\n",
+        )
+        .await
+        .unwrap();
+    ns_dir.clunk().await.unwrap();
+    root_store.clunk().await.unwrap();
+
+    let ns = Namespace::new("script-ns");
+    let srv = false9::SrvRegistry::new();
+    srv.register("store", store, "ramfs store").await.unwrap();
+    ns.bind("/srv", srv.service(), BindOptions::replace())
+        .await
+        .unwrap();
+    let ctl_svc = false9::NsCtlService::new(Arc::clone(&ns), Arc::clone(&srv));
+    ns.bind("/", ctl_svc, BindOptions::after()).await.unwrap();
+
+    let script = "\
+# mount store temporarily, import raw view, unmount scratch mountpoint!
+mount -c /srv/store /n/store
+. /n/store/_ns/raw
+unmount /n/store
+";
+    false9::eval_namespace_script(&ns, &srv, script, &BTreeMap::new(), None)
+        .await
+        .unwrap();
+
+    let root = ns.attach("", "u", None).await.unwrap();
+    // `/raw` retains live Service handles even after `/n/store` was unmounted!
+    assert_eq!(
+        read_all(root.as_ref(), &["raw", "note.md"]).await.unwrap(),
+        b"hello note\n"
+    );
+    assert_eq!(
+        read_all(root.as_ref(), &["raw", "logo.png"]).await.unwrap(),
+        b"PNGDATA"
+    );
+    // `/ns` prints active mounts and `/raw/.fs/index` merges both union layers
+    let ns_text = String::from_utf8(read_all(root.as_ref(), &["ns"]).await.unwrap()).unwrap();
+    assert!(ns_text.contains("/raw"));
+    let idx_text = String::from_utf8(
+        read_all(root.as_ref(), &["raw", ".fs", "index"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(idx_text.contains("/note.md"));
+    assert!(idx_text.contains("/logo.png"));
+
+    // Runtime write to `/ctl` can unmount `/raw`
+    let ctl = walk_path(root.as_ref(), &["ctl"]).await.unwrap();
+    ctl.open(OpenFlags::read_write()).await.unwrap();
+    ctl.write(0, b"unmount /raw\n").await.unwrap();
+    ctl.clunk().await.unwrap();
+    assert!(walk_path(root.as_ref(), &["raw"]).await.is_err());
+    root.clunk().await.unwrap();
+}
+
+#[tokio::test]
+async fn structex_inline_roundtrip_code_skip_and_boundary_safety() {
+    let spec = r"y/(?m)^```[^\n]*\n[\s\S]*?^```[ \t]*$|`[^`\n]+`|\\<\{/ x/<\{((?:[^}]|\}[^>])+)\}>/ cel($1)";
+    let compiled = false9::parse_structex(spec).unwrap();
+    let raw = "Status: <{ status }>\nOwner: <{ owner }>\nEscaped: \\<{ owner }>\nCode: `<{ status }>`\nMath: <{ 1 + 2 }>\n```\n<{ status }>\n```\nTag: <{ empty_tag }>\nNote: hello prose\n";
+
+    let proj = false9::project_inline(&compiled, raw, &MockHoleEval)
+        .await
+        .unwrap();
+    assert!(proj.rendered.contains("Status: open\n"));
+    assert!(proj.rendered.contains("Owner: Alice\n"));
+    assert!(proj.rendered.contains("Escaped: \\<{ owner }>\n"));
+    assert!(proj.rendered.contains("Code: `<{ status }>`\n"));
+    assert!(proj.rendered.contains("Math: 3\n"));
+    assert!(proj.rendered.contains("```\n<{ status }>\n```"));
+
+    // Strict GetPut law: no edit -> empty AlignedEdit
+    assert!(
+        false9::invert_inline_edit(&proj, &proj.rendered)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Simultaneous edit: hole + prose + empty hole + adding new expression
+    let edited = proj
+        .rendered
+        .replace("Status: open", "Status: done")
+        .replace("Tag: \n", "Tag: urgent\n")
+        .replace("hello prose", "updated <{ owner }>");
+    let aligned = false9::invert_inline_edit(&proj, &edited).unwrap();
+    assert_eq!(aligned.hole_updates.len(), 2);
+    assert_eq!(aligned.hole_updates[0].expr.trim(), "status");
+    assert_eq!(aligned.hole_updates[0].new_rendered, "done");
+    assert_eq!(aligned.hole_updates[1].expr.trim(), "empty_tag");
+    assert_eq!(aligned.hole_updates[1].new_rendered, "urgent");
+    assert_ne!(aligned.raw_edits, Vec::new());
+    let mut reconstructed = raw.to_owned();
+    for rep in aligned.raw_edits.iter().rev() {
+        reconstructed.replace_range(rep.start..rep.end, &rep.replacement);
+    }
+    assert!(reconstructed.contains("Note: updated <{ owner }>"));
+
+    // Editing a non-invertible expression rejects safely
+    let bad_computed = proj.rendered.replace("Math: 3", "Math: 9");
+    let err = false9::invert_inline_edit(&proj, &bad_computed).unwrap_err();
+    assert_eq!(err.errno, false9::Errno::Einval);
+
+    // Editing across a literal/hole boundary rejects safely
+    let bad_cross = proj.rendered.replace("Owner: Alice", "LeadBob");
+    let err2 = false9::invert_inline_edit(&proj, &bad_cross).unwrap_err();
+    assert_eq!(err2.errno, false9::Errno::Einval);
+}
+
+#[tokio::test]
+async fn structex_subfiles_split_markdown_sections() {
+    let spec = r#"{ n/\A---\r?\n([\s\S]*?)\r?\n---\r?\n/ file("frontmatter.yaml", $1) ; y/\A---\r?\n[\s\S]*?\r?\n---\r?\n/ file("body.md") }"#;
+    let prog = false9::parse_structex(spec).unwrap();
+    let doc = "---\ntitle: Demo\n---\nHello world\n";
+    let slices = false9::project_subfiles(&prog, doc);
+    assert_eq!(slices.len(), 2);
+    assert_eq!(slices[0].rel_path, "frontmatter.yaml");
+    assert_eq!(slices[0].content, "title: Demo");
+    assert_eq!(slices[1].rel_path, "body.md");
+    assert_eq!(slices[1].content, "Hello world\n");
+}

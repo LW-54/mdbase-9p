@@ -41,6 +41,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 clap = { version = "4", features = ["derive"] }
+regex-automata = "0.4"
+percent-encoding = "2"
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }

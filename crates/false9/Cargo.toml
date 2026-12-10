@@ -10,6 +10,7 @@ description = "false9 (⊥9): portable Plan 9 synthetic VFS core, bind namespace
 async-trait.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+regex-automata.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

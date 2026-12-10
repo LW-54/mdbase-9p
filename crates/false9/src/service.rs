@@ -20,6 +20,23 @@ pub trait Service: Send + Sync + 'static {
     async fn statfs(&self) -> Result<StatFs> {
         Ok(StatFs::default())
     }
+
+    /// Expose this service's [`DotFsBackend`] (when supported) so a parent union
+    /// mount can synthesize a unified `/.fs/` view over multiple mounted layers.
+    fn dotfs_backend(&self, _aname: &str) -> Option<Arc<dyn crate::dotfs::DotFsBackend>> {
+        None
+    }
+
+    /// Optional native subtree binding hook (Plan 9 `bind /mount/sub /target`),
+    /// letting services like `/srv/mdbase`, `/srv/structex`, or `/srv/query`
+    /// return a dedicated standalone [`Service`] (with its own `/.fs/`) for `subpath`.
+    async fn bind_target(
+        &self,
+        _aname: &str,
+        _subpath: &[String],
+    ) -> Option<Result<Arc<dyn Service>>> {
+        None
+    }
 }
 
 /// Plan 9 channel/fid primitive plus optional wide ops (`hyper9` / `9P2000.L`).
@@ -244,4 +261,218 @@ pub fn validate_open_dir(is_dir: bool, flags: OpenFlags) -> Result<()> {
         return Err(Error::not_dir("O_DIRECTORY set on non-directory"));
     }
     Ok(())
+}
+
+/// Service exposing a subtree (`prefix`) of an inner [`Service`] as a standalone root.
+pub struct SubtreeService {
+    inner: Arc<dyn Service>,
+    aname: String,
+    prefix: Vec<String>,
+}
+
+impl SubtreeService {
+    /// Construct a standalone service rooted at `prefix` under `inner.attach(aname)`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn Service>, aname: impl Into<String>, prefix: Vec<String>) -> Self {
+        Self {
+            inner,
+            aname: aname.into(),
+            prefix,
+        }
+    }
+}
+
+#[async_trait]
+impl Service for SubtreeService {
+    async fn attach(&self, aname: &str, uname: &str, n_uname: Option<u32>) -> Result<Arc<dyn Fid>> {
+        let effective_aname = if aname.is_empty() {
+            self.aname.as_str()
+        } else {
+            aname
+        };
+        let root = self.inner.attach(effective_aname, uname, n_uname).await?;
+        let target = if self.prefix.is_empty() {
+            root
+        } else {
+            let walked = root.walk(&self.prefix).await;
+            let _ = root.clunk().await;
+            let (_, opt) = walked?;
+            opt.ok_or_else(|| {
+                Error::not_found(format!("missing bind subpath {}", self.prefix.join("/")))
+            })?
+        };
+        Ok(Arc::new(SubtreeFid {
+            inner: target,
+            depth: 0,
+        }))
+    }
+
+    async fn statfs(&self) -> Result<StatFs> {
+        self.inner.statfs().await
+    }
+
+    fn dotfs_backend(&self, aname: &str) -> Option<Arc<dyn crate::dotfs::DotFsBackend>> {
+        let effective = if aname.is_empty() {
+            self.aname.as_str()
+        } else {
+            aname
+        };
+        let inner = self.inner.dotfs_backend(effective)?;
+        if self.prefix.is_empty() {
+            Some(inner)
+        } else {
+            let scoped: Arc<dyn crate::dotfs::DotFsBackend> =
+                Arc::new(crate::dotfs::SubtreeDotFsBackend::new(inner, &self.prefix));
+            Some(scoped)
+        }
+    }
+
+    async fn bind_target(
+        &self,
+        aname: &str,
+        subpath: &[String],
+    ) -> Option<Result<Arc<dyn Service>>> {
+        let mut combined = self.prefix.clone();
+        combined.extend_from_slice(subpath);
+        let effective = if aname.is_empty() {
+            self.aname.as_str()
+        } else {
+            aname
+        };
+        self.inner.bind_target(effective, &combined).await
+    }
+}
+
+struct SubtreeFid {
+    inner: Arc<dyn Fid>,
+    depth: usize,
+}
+
+#[async_trait]
+impl Fid for SubtreeFid {
+    fn qid(&self) -> Qid {
+        self.inner.qid()
+    }
+
+    async fn clone_fid(&self) -> Result<Arc<dyn Fid>> {
+        let cloned = self.inner.clone_fid().await?;
+        Ok(Arc::new(Self {
+            inner: cloned,
+            depth: self.depth,
+        }))
+    }
+
+    async fn walk(&self, wnames: &[String]) -> Result<(Vec<Qid>, Option<Arc<dyn Fid>>)> {
+        if wnames.is_empty() {
+            let cloned = self.clone_fid().await?;
+            return Ok((Vec::new(), Some(cloned)));
+        }
+        let mut cur = self.inner.clone_fid().await?;
+        let mut depth = self.depth;
+        let mut qids = Vec::with_capacity(wnames.len());
+        for (idx, name) in wnames.iter().enumerate() {
+            if depth == 0 && (name == ".." || name == ".") {
+                qids.push(cur.qid());
+                continue;
+            }
+            match cur.walk(std::slice::from_ref(name)).await {
+                Ok((_, Some(next))) => {
+                    if name == ".." {
+                        depth = depth.saturating_sub(1);
+                    } else if name != "." {
+                        depth = depth.saturating_add(1);
+                    }
+                    qids.push(next.qid());
+                    let _ = cur.clunk().await;
+                    cur = next;
+                }
+                Ok((_, None)) => {
+                    let _ = cur.clunk().await;
+                    return if idx == 0 {
+                        Err(Error::not_found(format!("missing {name}")))
+                    } else {
+                        Ok((qids, None))
+                    };
+                }
+                Err(err) => {
+                    let _ = cur.clunk().await;
+                    return if idx == 0 { Err(err) } else { Ok((qids, None)) };
+                }
+            }
+        }
+        Ok((qids, Some(Arc::new(Self { inner: cur, depth }))))
+    }
+
+    async fn open(&self, flags: OpenFlags) -> Result<(Qid, u32)> {
+        self.inner.open(flags).await
+    }
+
+    async fn create(
+        &self,
+        name: &str,
+        flags: OpenFlags,
+        perm: u32,
+        dm_bits: u32,
+        extension: Option<&str>,
+    ) -> Result<(Qid, u32)> {
+        self.inner
+            .create(name, flags, perm, dm_bits, extension)
+            .await
+    }
+
+    async fn read(&self, offset: u64, count: u32) -> Result<Bytes> {
+        self.inner.read(offset, count).await
+    }
+
+    async fn write(&self, offset: u64, data: &[u8]) -> Result<u32> {
+        self.inner.write(offset, data).await
+    }
+
+    async fn clunk(&self) -> Result<()> {
+        self.inner.clunk().await
+    }
+
+    async fn remove(&self) -> Result<()> {
+        self.inner.remove().await
+    }
+
+    async fn stat(&self) -> Result<Stat> {
+        self.inner.stat().await
+    }
+
+    async fn wstat(&self, changes: &StatChanges) -> Result<()> {
+        self.inner.wstat(changes).await
+    }
+
+    async fn readdir(&self) -> Result<Vec<Stat>> {
+        self.inner.readdir().await
+    }
+
+    async fn mkdir(&self, name: &str, perm: u32) -> Result<Qid> {
+        self.inner.mkdir(name, perm).await
+    }
+
+    async fn symlink(&self, name: &str, target: &str) -> Result<Qid> {
+        self.inner.symlink(name, target).await
+    }
+
+    async fn readlink(&self) -> Result<String> {
+        self.inner.readlink().await
+    }
+
+    async fn unlink_at(&self, name: &str, is_dir: bool) -> Result<()> {
+        self.inner.unlink_at(name, is_dir).await
+    }
+
+    async fn rename_at(&self, old_name: &str, new_dir: &dyn Fid, new_name: &str) -> Result<()> {
+        self.inner.rename_at(old_name, new_dir, new_name).await
+    }
+
+    async fn fsync(&self) -> Result<()> {
+        self.inner.fsync().await
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self.inner.as_any()
+    }
 }

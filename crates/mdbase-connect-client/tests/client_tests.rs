@@ -628,3 +628,138 @@ async fn length_prefixed_u16_carrier_recv_is_cancel_safe() {
     let received = carrier.recv().await.unwrap().unwrap();
     assert_eq!(received, payload);
 }
+
+async fn submit_single_op(
+    client: &mdbase_connect_client::CollectionClient,
+    op: Op,
+    include_full: bool,
+) -> mdbase_connect_client::Result<Option<mdbase_connect_client::types::Receipt>> {
+    let receipts = client
+        .submit(SubmitParams {
+            ops: vec![op],
+            mutation_id: None,
+            conflict_mode: None,
+            timezone: None,
+            allow_partial: None,
+            mutation_ids: None,
+            dry_run: None,
+            include: include_full.then_some(Include {
+                effective: Some(true),
+                body: Some(true),
+                document: Some(true),
+                diagnostics: None,
+            }),
+            wait: Some(WaitFor::Confirmed),
+            validation: None,
+            source: None,
+            room: None,
+        })
+        .await?;
+    Ok(receipts.into_iter().next())
+}
+
+#[tokio::test]
+async fn mock_update_preserves_yaml_comments_and_handles_body_edits_and_cas() {
+    use mdbase_connect_client::types::{BodyEdit, DataMap, ReceiptState, Update};
+
+    let replica = MockReplica::new();
+    let client = replica.connect().await.unwrap();
+
+    let id = new_uuid_v7();
+    let initial = "---\n# keep this yaml comment\ntitle: \"Alpha\"\nstatus: open\ntags:\n  - work\n  - urgent\nremove_me: bye\n---\nHello αβγ world\n";
+    let r1 = submit_single_op(
+        &client,
+        Op::Create(Create {
+            id,
+            path: Some("notes/u.md".to_owned()),
+            type_name: Some("note".to_owned()),
+            frontmatter: None,
+            body: None,
+            document: Some(Text::Inline(initial.to_owned())),
+        }),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let rev1 = r1.records.as_ref().unwrap()[0].revision;
+
+    // Stale CAS revision rejects cleanly.
+    let bad = submit_single_op(
+        &client,
+        Op::Update(Update {
+            id,
+            patch: Some(DataMap(vec![(
+                "status".to_owned(),
+                Value::Text("done".to_owned()),
+            )])),
+            unset: None,
+            add: None,
+            remove: None,
+            body: None,
+            body_edits: None,
+            body_base: None,
+            body_base_text: None,
+            base: None,
+            if_revision: Some(sha256_hash(b"stale")),
+            update_refs: None,
+        }),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(bad.state, ReceiptState::Rejected);
+    assert_eq!(bad.problem.as_ref().unwrap().code, "conflict");
+
+    // Atomic Update: patch + unset + list add/remove + Unicode scalar BodyEdit ("αβγ" at scalar 6..9).
+    let ok = submit_single_op(
+        &client,
+        Op::Update(Update {
+            id,
+            patch: Some(DataMap(vec![(
+                "status".to_owned(),
+                Value::Text("done".to_owned()),
+            )])),
+            unset: Some(vec!["remove_me".to_owned()]),
+            add: Some(DataMap(vec![(
+                "tags".to_owned(),
+                vec![
+                    Value::Text("pinned".to_owned()),
+                    Value::Text("work".to_owned()),
+                ],
+            )])),
+            remove: Some(DataMap(vec![(
+                "tags".to_owned(),
+                vec![Value::Text("urgent".to_owned())],
+            )])),
+            body: None,
+            body_edits: Some(vec![BodyEdit {
+                start: 6,
+                end: 9,
+                insert: "Ω".to_owned(),
+            }]),
+            body_base: None,
+            body_base_text: None,
+            base: None,
+            if_revision: Some(rev1),
+            update_refs: None,
+        }),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ok.state, ReceiptState::Confirmed);
+    let rec = &ok.records.as_ref().unwrap()[0];
+    let updated_doc = rec.document.as_deref().unwrap();
+    assert!(
+        updated_doc.contains("# keep this yaml comment"),
+        "{updated_doc}"
+    );
+    assert!(updated_doc.contains("status: done"), "{updated_doc}");
+    assert!(!updated_doc.contains("remove_me:"), "{updated_doc}");
+    assert!(updated_doc.contains("pinned"), "{updated_doc}");
+    assert!(!updated_doc.contains("urgent"), "{updated_doc}");
+    assert_eq!(rec.body.as_deref().unwrap(), "Hello Ω world\n");
+}

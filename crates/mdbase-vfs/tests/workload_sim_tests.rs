@@ -1637,25 +1637,25 @@ async fn mdbase_op_rejected_and_readonly(
         return Err(format!("invalid note `{path}` unexpectedly succeeded"));
     }
 
-    let rej_dir = walk_rel(root, ".mdbase/rejected").await?;
+    let rej_dir = walk_rel(root, "n/mdbase/rejected").await?;
     let rej_res: false9::Result<Vec<false9::Stat>> = async {
         rej_dir.open(OpenFlags::read_only()).await?;
         rej_dir.readdir().await
     }
     .await;
     let _ = rej_dir.clunk().await;
-    let entries = rej_res.map_err(|e| format!("readdir .mdbase/rejected: {e}"))?;
+    let entries = rej_res.map_err(|e| format!("readdir n/mdbase/rejected: {e}"))?;
     let saved_name = entries
         .iter()
         .find(|s| s.name != "." && s.name != "..")
         .map(|s| s.name.clone())
-        .ok_or_else(|| "expected preserved buffer under /.mdbase/rejected/".to_owned())?;
-    let saved_bytes = read_fid_all(root, &format!(".mdbase/rejected/{saved_name}")).await?;
+        .ok_or_else(|| "expected preserved buffer under /n/mdbase/rejected/".to_owned())?;
+    let saved_bytes = read_fid_all(root, &format!("n/mdbase/rejected/{saved_name}")).await?;
     if !String::from_utf8_lossy(&saved_bytes).contains(INVALID_MARKER) {
         return Err("rejected buffer missing invalid payload".to_owned());
     }
 
-    let ctl = walk_rel(root, ".mdbase/ctl").await?;
+    let ctl = walk_rel(root, "n/mdbase/ctl").await?;
     let ctl_res: false9::Result<()> = async {
         ctl.open(OpenFlags::write_only()).await?;
         ctl.write(0, b"clear-rejected\n").await?;
@@ -1808,17 +1808,24 @@ async fn verify_mdbase_convergence(
         .map_err(|e| format!("final sync_once: {e}"))?;
     verify_mdbase_entries(raw, ext_client, oracle).await?;
 
-    let projected = vfs.projected_records().await;
-    let proj_map: BTreeMap<String, String> =
-        projected.into_iter().map(|r| (r.path, r.b3)).collect();
+    let proj_map: BTreeMap<String, String> = vfs
+        .store()
+        .with_state(|st| {
+            st.entries
+                .iter()
+                .filter(|&(_, e)| matches!(e.kind, mdbase_vfs::RawEntryKind::Record { .. }))
+                .map(|(p, e)| (p.clone(), e.b3.clone()))
+                .collect()
+        })
+        .await;
     for (path, want_bytes) in &oracle.notes {
         let Some(got_b3) = proj_map.get(path) else {
-            return Err(format!("projected_records missing `{path}`"));
+            return Err(format!("store records missing `{path}`"));
         };
         let want_b3 = b3_hash(want_bytes);
         if *got_b3 != want_b3 {
             return Err(format!(
-                "projected_records hash mismatch for `{path}`: {got_b3} != {want_b3}"
+                "store record hash mismatch for `{path}`: {got_b3} != {want_b3}"
             ));
         }
     }

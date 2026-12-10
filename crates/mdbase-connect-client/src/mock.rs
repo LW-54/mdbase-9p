@@ -1348,6 +1348,7 @@ fn apply_op(
 ) -> std::result::Result<(Option<Change>, Option<RecordView>), Box<Problem>> {
     match op {
         Op::Create(c) => apply_create_op(s, c, inc_doc, inc_body),
+        Op::Update(u) => apply_update_op(s, u, inc_doc, inc_body),
         Op::Document(d) => apply_document_op(s, d, inc_doc, inc_body),
         Op::Rename(r) => apply_rename_op(s, r, inc_doc, inc_body),
         Op::Delete(d) => apply_delete_op(s, &d),
@@ -1361,6 +1362,290 @@ fn apply_op(
             "unsupported op in mock",
         )),
     }
+}
+
+fn wire_to_core_value(v: &Value) -> mdbn_core::value::Value {
+    match v {
+        Value::Null => mdbn_core::value::Value::Null,
+        Value::Bool(b) => mdbn_core::value::Value::Bool(*b),
+        Value::Int(i) => mdbn_core::value::Value::Int(*i),
+        Value::Float(f) => {
+            mdbn_core::value::Value::float(*f).unwrap_or(mdbn_core::value::Value::Null)
+        }
+        Value::Text(s) => mdbn_core::value::Value::Text(s.clone()),
+        Value::List(items) => {
+            mdbn_core::value::Value::List(items.iter().map(wire_to_core_value).collect())
+        }
+        Value::Map(entries) => {
+            let mut m = mdbn_core::value::Map::new();
+            for (k, val) in entries {
+                m.insert(k.clone(), wire_to_core_value(val));
+            }
+            mdbn_core::value::Value::Map(m)
+        }
+    }
+}
+
+fn set_nested_map_value(
+    root: &mdbn_core::value::Map,
+    key_path: &str,
+    new_val: Option<mdbn_core::value::Value>,
+) -> std::result::Result<(String, mdbn_core::writer::Change), Box<Problem>> {
+    if root.contains_key(key_path) || !key_path.contains('.') {
+        return Ok((
+            key_path.to_owned(),
+            new_val.map_or(
+                mdbn_core::writer::Change::Remove,
+                mdbn_core::writer::Change::Set,
+            ),
+        ));
+    }
+    let mut segs = key_path.split('.');
+    let Some(first) = segs.next() else {
+        return Err(problem(
+            "invalid_request",
+            Recovery::FixRequest,
+            "empty field path",
+        ));
+    };
+    let rest: Vec<&str> = segs.collect();
+    if rest.is_empty() || first.is_empty() || rest.iter().any(|s| s.is_empty()) {
+        return Err(problem(
+            "invalid_request",
+            Recovery::FixRequest,
+            &format!("invalid field path '{key_path}'"),
+        ));
+    }
+    let mut updated_top = match root.get(first) {
+        Some(mdbn_core::value::Value::Map(m)) => m.clone(),
+        None | Some(mdbn_core::value::Value::Null) => mdbn_core::value::Map::new(),
+        _ => {
+            return Err(problem(
+                "invalid_request",
+                Recovery::FixRequest,
+                &format!("field '{first}' is not a map"),
+            ));
+        }
+    };
+    apply_nested_step(&mut updated_top, &rest, new_val)?;
+    Ok((
+        first.to_owned(),
+        mdbn_core::writer::Change::Set(mdbn_core::value::Value::Map(updated_top)),
+    ))
+}
+
+fn apply_nested_step(
+    map: &mut mdbn_core::value::Map,
+    path: &[&str],
+    new_val: Option<mdbn_core::value::Value>,
+) -> std::result::Result<(), Box<Problem>> {
+    let Some((head, tail)) = path.split_first() else {
+        return Ok(());
+    };
+    if tail.is_empty() {
+        match new_val {
+            Some(v) => {
+                let _ = map.insert((*head).to_owned(), v);
+            }
+            None => {
+                let _ = map.remove(head);
+            }
+        }
+        return Ok(());
+    }
+    let mut sub = match map.get(head) {
+        Some(mdbn_core::value::Value::Map(m)) => m.clone(),
+        None | Some(mdbn_core::value::Value::Null) => mdbn_core::value::Map::new(),
+        _ => {
+            return Err(problem(
+                "invalid_request",
+                Recovery::FixRequest,
+                &format!("nested key '{head}' is not a map"),
+            ));
+        }
+    };
+    apply_nested_step(&mut sub, tail, new_val)?;
+    map.insert((*head).to_owned(), mdbn_core::value::Value::Map(sub));
+    Ok(())
+}
+
+fn apply_update_op(
+    s: &mut MockState,
+    u: crate::types::Update,
+    inc_doc: bool,
+    inc_body: bool,
+) -> std::result::Result<(Option<Change>, Option<RecordView>), Box<Problem>> {
+    let existing = s
+        .records
+        .values()
+        .find(|r| r.id == u.id)
+        .cloned()
+        .ok_or_else(|| problem("not_found", Recovery::Refresh, "record not found"))?;
+    if let Some(if_rev) = u.if_revision
+        && existing.revision != if_rev
+    {
+        return Err(problem("conflict", Recovery::ResolveConflict, "revision"));
+    }
+
+    let doc = mdbn_core::doc::Document::parse_at(&existing.path, &existing.document);
+    if let Some(prob) = doc.problem() {
+        return Err(problem(
+            "invalid_record",
+            Recovery::FixRequest,
+            &format!("cannot update malformed frontmatter: {}", prob.reason()),
+        ));
+    }
+
+    let changes = build_update_changes(
+        doc.frontmatter(),
+        u.unset.unwrap_or_default(),
+        u.patch,
+        u.add,
+        u.remove,
+    )?;
+    let replacement_body = resolve_update_body(
+        doc.body(),
+        u.body,
+        u.body_edits.unwrap_or_default(),
+        u.body_base_text,
+    )?;
+    let new_doc = mdbn_core::writer::write(&doc, &changes, replacement_body.as_deref())
+        .map_err(|e| problem("invalid_record", Recovery::FixRequest, &e.to_string()))?;
+    validate_doc(&new_doc)?;
+
+    let ver = s.bump_version();
+    let updated = MockRecord {
+        id: existing.id,
+        path: existing.path.clone(),
+        document: new_doc.clone(),
+        revision: sha256_hash(new_doc.as_bytes()),
+        types: existing.types,
+        seq: s.seq,
+        mtime_ms: s.now_ms,
+    };
+    s.records.insert(existing.path, updated.clone());
+    let view = MockState::to_record_view(&updated, inc_doc, inc_body);
+    Ok((
+        Some(Change {
+            id: updated.id,
+            path: updated.path,
+            kind: ChangeKind::Put,
+            version: ver,
+            entity: Some(ChangeEntity::Record),
+            types: Some(updated.types),
+        }),
+        Some(view),
+    ))
+}
+
+fn build_update_changes(
+    fm_initial: &mdbn_core::value::Map,
+    unset: Vec<String>,
+    patch: Option<DataMap<Value>>,
+    add: Option<DataMap<Vec<Value>>>,
+    remove: Option<DataMap<Vec<Value>>>,
+) -> std::result::Result<Vec<(String, mdbn_core::writer::Change)>, Box<Problem>> {
+    let mut fm_cur = fm_initial.clone();
+    let mut changes: Vec<(String, mdbn_core::writer::Change)> = Vec::new();
+
+    for key in unset {
+        let ch = set_nested_map_value(&fm_cur, &key, None)?;
+        if let mdbn_core::writer::Change::Set(ref v) = ch.1 {
+            fm_cur.insert(ch.0.clone(), v.clone());
+        } else {
+            let _ = fm_cur.remove(&ch.0);
+        }
+        changes.push(ch);
+    }
+
+    if let Some(patch_map) = patch {
+        for (key, val) in patch_map.0 {
+            let ch = set_nested_map_value(&fm_cur, &key, Some(wire_to_core_value(&val)))?;
+            if let mdbn_core::writer::Change::Set(ref v) = ch.1 {
+                fm_cur.insert(ch.0.clone(), v.clone());
+            }
+            changes.push(ch);
+        }
+    }
+
+    if let Some(add_map) = add {
+        for (key, items) in add_map.0 {
+            let mut list = match fm_cur.get(&key) {
+                Some(mdbn_core::value::Value::List(cur)) => cur.clone(),
+                None | Some(mdbn_core::value::Value::Null) => Vec::new(),
+                _ => {
+                    return Err(problem(
+                        "invalid_request",
+                        Recovery::FixRequest,
+                        &format!("field '{key}' is not a list"),
+                    ));
+                }
+            };
+            for item in items {
+                let cv = wire_to_core_value(&item);
+                if !list.iter().any(|cur| cur.same(&cv)) {
+                    list.push(cv);
+                }
+            }
+            let new_list = mdbn_core::value::Value::List(list);
+            fm_cur.insert(key.clone(), new_list.clone());
+            changes.push((key, mdbn_core::writer::Change::Set(new_list)));
+        }
+    }
+
+    if let Some(rem_map) = remove {
+        for (key, items) in rem_map.0 {
+            let targets: Vec<mdbn_core::value::Value> =
+                items.iter().map(wire_to_core_value).collect();
+            if let Some(mdbn_core::value::Value::List(cur)) = fm_cur.get(&key) {
+                let filtered: Vec<mdbn_core::value::Value> = cur
+                    .iter()
+                    .filter(|elem| !targets.iter().any(|t| elem.same(t)))
+                    .cloned()
+                    .collect();
+                let new_list = mdbn_core::value::Value::List(filtered);
+                fm_cur.insert(key.clone(), new_list.clone());
+                changes.push((key, mdbn_core::writer::Change::Set(new_list)));
+            }
+        }
+    }
+
+    Ok(changes)
+}
+
+fn resolve_update_body(
+    cur_body: &str,
+    body: Option<Text>,
+    body_edits: Vec<crate::types::BodyEdit>,
+    body_base_text: Option<Text>,
+) -> std::result::Result<Option<String>, Box<Problem>> {
+    if let Some(body_txt) = body {
+        return Ok(Some(inline_text(body_txt)?));
+    }
+    if body_edits.is_empty() {
+        return Ok(None);
+    }
+    let core_edits: Vec<mdbn_core::merge::BodyEdit> = body_edits
+        .into_iter()
+        .map(|e| mdbn_core::merge::BodyEdit {
+            start: e.start,
+            end: e.end,
+            insert: e.insert,
+        })
+        .collect();
+    let next_body = match body_base_text {
+        Some(base_t) => {
+            let base_str = inline_text(base_t)?;
+            mdbn_core::merge::apply_body_edits(
+                cur_body,
+                mdbn_core::merge::BodyBase::Text(&base_str),
+                &core_edits,
+            )
+        }
+        None => mdbn_core::merge::apply_edits(cur_body, &core_edits),
+    }
+    .map_err(|err| problem(err.code, Recovery::ResolveConflict, err.reason))?;
+    Ok(Some(next_body))
 }
 
 fn apply_create_op(

@@ -865,6 +865,11 @@ impl Service for RamFs {
             }),
         }))
     }
+
+    fn dotfs_backend(&self, _aname: &str) -> Option<Arc<dyn DotFsBackend>> {
+        let backend: Arc<dyn DotFsBackend> = Arc::<MemService>::clone(&self.inner);
+        Some(backend)
+    }
 }
 
 struct ExclGuard {

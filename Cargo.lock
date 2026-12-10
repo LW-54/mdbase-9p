@@ -457,6 +457,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "regex-automata",
  "thiserror",
  "tokio",
 ]
@@ -952,6 +953,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures-util",
+ "mdbn-core",
  "mdbn-noise",
  "mdbn-wire",
  "p256",
@@ -982,6 +984,7 @@ dependencies = [
  "false9-9p",
  "mdbase-connect-client",
  "mdbn-core",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror",

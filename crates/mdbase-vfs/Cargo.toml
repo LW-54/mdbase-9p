@@ -9,6 +9,7 @@ description = "Portable, protocol-agnostic synthetic VFS core for mdbase collect
 [dependencies]
 mdbase-connect-client = { path = "../mdbase-connect-client", default-features = false }
 false9 = { path = "../false9" }
+percent-encoding.workspace = true
 mdbn-core.workspace = true
 bytes.workspace = true
 blake3.workspace = true

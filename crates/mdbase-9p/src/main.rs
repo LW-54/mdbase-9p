@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use false9::{RamFs, Service};
-use false9_9p::{serve_stdio, serve_tcp, serve_unix, serve_ws};
+use false9_9p::{Proxy9pDialer, serve_stdio, serve_tcp, serve_unix, serve_ws};
+use mdbase_connect_client::CollectionClient;
 use mdbase_connect_client::auth::file_store::FileGrantStore;
 use mdbase_connect_client::auth::oauth::{
     ConnectAuthClient, await_loopback_callback, parse_callback_url,
@@ -17,7 +18,7 @@ use mdbase_connect_client::carrier::ClientInfo;
 use mdbase_connect_client::mock::MockReplica;
 use mdbase_connect_client::transport::direct::pair_direct;
 use mdbase_connect_client::transport::{ConnectMode, connect_stored_grant_reconnectable};
-use mdbase_vfs::MdbaseVfs;
+use mdbase_vfs::{MdbaseVfs, VfsConfig};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::net::TcpListener;
 
@@ -69,6 +70,18 @@ struct ServeSourceArgs {
     /// Periodic live-sync poll/keepalive interval in seconds (`0` disables polling).
     #[arg(long, default_value_t = 5)]
     poll_interval: u64,
+
+    /// Optional host `namespace(6)` script file overriding `_9p/namespace`.
+    #[arg(long)]
+    namespace: Option<PathBuf>,
+
+    /// Dial an external 9P server and post it at `/srv/<name>` (`name=unix:/path` or `name=tcp:host:port`).
+    #[arg(long = "srv", value_name = "NAME=ADDR")]
+    srv: Vec<String>,
+
+    /// Seed starter `_9p/*` configuration files into `/n/mdbase/files/_9p/*` if missing.
+    #[arg(long)]
+    init_9p: bool,
 }
 
 #[derive(Debug, Args)]
@@ -105,6 +118,10 @@ enum Commands {
         /// Print the authorization URL and allow pasting the callback URL on stdin.
         #[arg(long)]
         headless: bool,
+
+        /// Seed starter `_9p/*` Plan 9 namespace & structex files after connecting.
+        #[arg(long)]
+        init_9p: bool,
     },
 
     /// Pair directly with a self-hosted mdbase replica (`mdbase pair-app`) using a pairing code.
@@ -122,6 +139,28 @@ enum Commands {
         /// Allowed Origin header expected by `mdbase self-host` / `mdbase pair-app`.
         #[arg(long, default_value = DEFAULT_DIRECT_ORIGIN)]
         origin: String,
+
+        /// Seed starter `_9p/*` Plan 9 namespace & structex files after pairing.
+        #[arg(long)]
+        init_9p: bool,
+    },
+
+    /// Seed starter `_9p/*` configuration files into a collection if missing.
+    Init {
+        /// Collection ID, name, or alias (optional when exactly one grant is stored).
+        collection: Option<String>,
+
+        /// Run against the built-in mock demo collection instead of a stored grant.
+        #[arg(long, conflicts_with_all = ["collection", "local_only", "remote_only"])]
+        mock: bool,
+
+        /// Require connecting via local `mdbn-daemon` IPC instead of Connect relay.
+        #[arg(long, conflicts_with = "remote_only")]
+        local_only: bool,
+
+        /// Require connecting via remote Connect relay/hosted route instead of local daemon IPC.
+        #[arg(long, conflicts_with = "local_only")]
+        remote_only: bool,
     },
 
     /// List stored Connect and direct collection grants.
@@ -180,13 +219,21 @@ async fn run(cli: Cli) -> CliResult<()> {
             alias,
             collection,
             headless,
-        } => cmd_connect(server, port, alias, collection, headless).await,
+            init_9p,
+        } => cmd_connect(server, port, alias, collection, headless, init_9p).await,
         Commands::PairDirect {
             url,
             code,
             alias,
             origin,
-        } => cmd_pair_direct(url, code, alias, origin).await,
+            init_9p,
+        } => cmd_pair_direct(url, code, alias, origin, init_9p).await,
+        Commands::Init {
+            collection,
+            mock,
+            local_only,
+            remote_only,
+        } => cmd_init(collection, mock, local_only, remote_only).await,
         Commands::Collections => cmd_collections().await,
         Commands::Disconnect { target } => cmd_disconnect(target).await,
         Commands::Serve {
@@ -197,35 +244,36 @@ async fn run(cli: Cli) -> CliResult<()> {
     }
 }
 
+async fn bind_oauth_listener(port: u16, headless: bool) -> CliResult<(u16, Option<TcpListener>)> {
+    match TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => {
+            let bound = l
+                .local_addr()
+                .map_err(|e| format!("local_addr: {e}"))?
+                .port();
+            Ok((bound, Some(l)))
+        }
+        Err(e) if headless => {
+            let fallback = if port == 0 { 18423 } else { port };
+            tracing::warn!(
+                "could not bind loopback callback listener ({e}); falling back to stdin URL mode on port {fallback}"
+            );
+            Ok((fallback, None))
+        }
+        Err(e) => Err(format!("bind 127.0.0.1:{port} for OAuth callback: {e}")),
+    }
+}
+
 async fn cmd_connect(
     server: String,
     port: u16,
     alias: Option<String>,
     collection: Option<String>,
     headless: bool,
+    init_9p: bool,
 ) -> CliResult<()> {
     let store = FileGrantStore::open_default().map_err(|e| e.to_string())?;
-
-    let (actual_port, listener) = match TcpListener::bind(("127.0.0.1", port)).await {
-        Ok(l) => {
-            let bound = l
-                .local_addr()
-                .map_err(|e| format!("local_addr: {e}"))?
-                .port();
-            (bound, Some(l))
-        }
-        Err(e) => {
-            if headless {
-                let fallback = if port == 0 { 18423 } else { port };
-                tracing::warn!(
-                    "could not bind loopback callback listener ({e}); falling back to stdin URL mode on port {fallback}"
-                );
-                (fallback, None)
-            } else {
-                return Err(format!("bind 127.0.0.1:{port} for OAuth callback: {e}"));
-            }
-        }
-    };
+    let (actual_port, listener) = bind_oauth_listener(port, headless).await?;
 
     let auth = ConnectAuthClient::new(&server).map_err(|e| e.to_string())?;
     let pending = auth
@@ -292,7 +340,13 @@ async fn cmd_connect(
     println!(
         "Note: for Private (E2E) collections, approve `mdbase-9p` in the mdbase desktop app if prompted before serving."
     );
-    let serve_key = grant.alias.as_deref().unwrap_or(&grant.collection_id);
+    let serve_key = grant
+        .alias
+        .clone()
+        .unwrap_or_else(|| grant.collection_id.clone());
+    if init_9p {
+        seed_grant_9p(Arc::new(store), StoredGrant::Connect(Box::new(grant))).await?;
+    }
     println!("Next: `mdbase-9p serve {serve_key} --unix /tmp/mdbase-9p.sock`");
     Ok(())
 }
@@ -346,6 +400,7 @@ async fn cmd_pair_direct(
     code: String,
     alias: Option<String>,
     origin: String,
+    init_9p: bool,
 ) -> CliResult<()> {
     let store = FileGrantStore::open_default().map_err(|e| e.to_string())?;
     let secret_hex = pair_direct(&url, &code, &origin)
@@ -360,7 +415,7 @@ async fn cmd_pair_direct(
         origin: origin.clone(),
     };
     store
-        .save_grant(StoredGrant::Direct(grant))
+        .save_grant(StoredGrant::Direct(grant.clone()))
         .await
         .map_err(|e| e.to_string())?;
 
@@ -369,6 +424,9 @@ async fn cmd_pair_direct(
     println!("  url:       {url}");
     println!("  origin:    {origin}");
     println!("  stored_in: {}", store.path().display());
+    if init_9p {
+        seed_grant_9p(Arc::new(store), StoredGrant::Direct(grant)).await?;
+    }
     Ok(())
 }
 
@@ -449,6 +507,92 @@ async fn cmd_disconnect(target: String) -> CliResult<()> {
     }
 }
 
+async fn connect_collection_client(
+    collection: Option<&str>,
+    mock: bool,
+    local_only: bool,
+    remote_only: bool,
+) -> CliResult<Arc<CollectionClient>> {
+    if mock {
+        tracing::info!("connecting to built-in MockReplica demo collection");
+        return MockReplica::demo()
+            .connect()
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let store = Arc::new(FileGrantStore::open_default().map_err(|e| e.to_string())?);
+    let grant = resolve_grant(store.as_ref(), collection).await?;
+    let connect_mode = if local_only {
+        ConnectMode::LocalOnly
+    } else if remote_only {
+        ConnectMode::RemoteOnly
+    } else {
+        ConnectMode::Auto
+    };
+    tracing::info!(grant_key = %grant.key(), ?connect_mode, "connecting to collection");
+    connect_stored_grant_reconnectable(store, grant, connect_mode, ClientInfo::default())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn seed_grant_9p(store: Arc<FileGrantStore>, grant: StoredGrant) -> CliResult<()> {
+    let client =
+        connect_stored_grant_reconnectable(store, grant, ConnectMode::Auto, ClientInfo::default())
+            .await
+            .map_err(|e| e.to_string())?;
+    let vfs = MdbaseVfs::connect_and_hydrate(client)
+        .await
+        .map_err(|e| e.to_string())?;
+    let created = vfs.seed_starter_9p().await.map_err(|e| e.to_string())?;
+    print_seeded_paths(&created);
+    Ok(())
+}
+
+fn print_seeded_paths(created: &[String]) {
+    if created.is_empty() {
+        println!("Starter `_9p/*` files already exist in `/n/mdbase/files/_9p/`.");
+    } else {
+        println!("Seeded starter `_9p/*` files:");
+        for path in created {
+            println!("  /n/mdbase/files/{path}");
+        }
+    }
+}
+
+async fn cmd_init(
+    collection: Option<String>,
+    mock: bool,
+    local_only: bool,
+    remote_only: bool,
+) -> CliResult<()> {
+    let client =
+        connect_collection_client(collection.as_deref(), mock, local_only, remote_only).await?;
+    let vfs = MdbaseVfs::connect_and_hydrate(client)
+        .await
+        .map_err(|e| e.to_string())?;
+    let created = vfs.seed_starter_9p().await.map_err(|e| e.to_string())?;
+    print_seeded_paths(&created);
+    Ok(())
+}
+
+fn parse_srv_specs(raw: &[String]) -> CliResult<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((name, addr)) = item.split_once('=') else {
+            return Err(format!("invalid --srv `{item}`: expected <name>=<addr>"));
+        };
+        let clean_name = name.trim();
+        let clean_addr = addr.trim();
+        if clean_name.is_empty() || clean_addr.is_empty() {
+            return Err(format!(
+                "invalid --srv `{item}`: name and addr cannot be empty"
+            ));
+        }
+        out.push((clean_name.to_owned(), clean_addr.to_owned()));
+    }
+    Ok(out)
+}
+
 async fn cmd_serve(
     source: ServeSourceArgs,
     mode: ServeModeArgs,
@@ -460,29 +604,30 @@ async fn cmd_serve(
         return serve_transport(transport_args, ram, "ramfs").await;
     }
 
-    let client = if mode.mock {
-        tracing::info!("connecting to built-in MockReplica demo collection");
-        MockReplica::demo()
-            .connect()
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        let store = Arc::new(FileGrantStore::open_default().map_err(|e| e.to_string())?);
-        let grant = resolve_grant(store.as_ref(), source.collection.as_deref()).await?;
-        let connect_mode = if source.local_only {
-            ConnectMode::LocalOnly
-        } else if source.remote_only {
-            ConnectMode::RemoteOnly
-        } else {
-            ConnectMode::Auto
-        };
-        tracing::info!(grant_key = %grant.key(), ?connect_mode, "connecting to collection");
-        connect_stored_grant_reconnectable(store, grant, connect_mode, ClientInfo::default())
-            .await
-            .map_err(|e| e.to_string())?
+    let namespace_script = match source.namespace {
+        Some(ref path) => Some(
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("read --namespace `{}`: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+    let extra_srv = parse_srv_specs(&source.srv)?;
+    let config = VfsConfig {
+        namespace_script,
+        extra_srv,
+        init_9p: source.init_9p,
+        srv_dialer: Some(Arc::new(Proxy9pDialer)),
     };
 
-    let vfs = MdbaseVfs::connect_and_hydrate(client.clone())
+    let client = connect_collection_client(
+        source.collection.as_deref(),
+        mode.mock,
+        source.local_only,
+        source.remote_only,
+    )
+    .await?;
+
+    let vfs = MdbaseVfs::connect_and_hydrate_with_config(client.clone(), config)
         .await
         .map_err(|e| e.to_string())?;
     let _live_sync = (source.poll_interval > 0)
@@ -508,7 +653,7 @@ async fn cmd_serve(
     if !caps.iter().any(|c| c == "records.edit") && !caps.iter().any(|c| c == "records.create") {
         tracing::warn!(
             capabilities = ?caps,
-            "grant does not include `records.create` or `records.edit` — writes in /raw will be rejected by mdbase; re-run `mdbase-9p connect` and enable write permissions"
+            "grant does not include `records.create` or `records.edit` — writes will be rejected by mdbase; re-run `mdbase-9p connect` and enable write permissions"
         );
     }
 

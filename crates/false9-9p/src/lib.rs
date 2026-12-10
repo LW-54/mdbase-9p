@@ -3,9 +3,12 @@
 //! `false9-9p`: pure-Rust, zero-`unsafe` dual `9P2000` + `9P2000.L` server and wire codec
 //! backing [`false9::Service`] over Unix sockets, TCP, stdio, and WebSocket binary frames.
 
+pub mod client;
 pub mod session;
 pub mod transport;
 pub mod wire;
+
+pub use client::{Proxy9pDialer, Proxy9pService};
 
 pub use session::{FrameWriter, Session};
 #[cfg(unix)]

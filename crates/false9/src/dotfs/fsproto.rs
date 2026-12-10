@@ -370,6 +370,19 @@ impl EventRecord {
     }
 
     #[must_use]
+    pub const fn with_seq(mut self, new_seq: u64) -> Self {
+        match &mut self {
+            Self::Seq { seq }
+            | Self::Put { seq, .. }
+            | Self::Del { seq, .. }
+            | Self::Mv { seq, .. }
+            | Self::Flags { seq, .. }
+            | Self::Reset { seq } => *seq = new_seq,
+        }
+        self
+    }
+
+    #[must_use]
     pub fn primary_path(&self) -> Option<&str> {
         match self {
             Self::Put { entry, .. } => Some(&entry.path),

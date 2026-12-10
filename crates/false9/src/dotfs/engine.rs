@@ -381,6 +381,11 @@ pub trait DotFsBackend: Send + Sync + 'static {
     /// Returns an error on backend I/O failure.
     async fn stat_entry(&self, path: &str) -> Result<Option<IndexEntry>>;
 
+    /// Whether this layer owns/accepts mutations targeting `path` inside a union mount.
+    fn accepts_path(&self, _path: &str, _is_dir: bool) -> bool {
+        true
+    }
+
     async fn ctl_mkdir(&self, path: &str, base: Base, dev: Option<&str>) -> CtlReply {
         let _ = (path, base, dev);
         CtlReply::Invalid("mkdir is not supported".to_owned())

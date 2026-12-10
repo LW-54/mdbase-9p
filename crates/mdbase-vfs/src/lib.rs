@@ -1,20 +1,30 @@
-//! Portable synthetic VFS for `mdbase-connect` collections built on `false9` and `mdbn-core`.
+//! Portable synthetic VFS for `mdbase-connect` collections built on Plan 9
+//! primitives and `false9::Namespace` composition.
 //!
-//! Collection root mounts:
-//! - `/raw`: Full collection filesystem with `/raw/.fs/` (`DotFsCaps::full_sync()`),
-//!   also attachable directly via `aname = "raw"`.
-//! - `/.fs`: Walk-only root `9p-dotfs` watchable index & live events (`DotFsCaps::watchable_readonly()`).
-//! - `/.mdbase`: Walk-only collection status, control, errors, rejected buffers, and conflict holds.
+//! Exposed Plan 9 `/srv` devices:
+//! - `/srv/mdbase`: 1-to-1 typed representation & primitive operations over `CollectionStore`
+//! - `/srv/structex`: Bidirectional structural-regexp & CEL span transducer
+//! - `/srv/query`: Relational walk-combinator query engine (`Spec 11`)
+//! - `/srv/views`: Unified `obsidian.base` (`.base`) and `mdbase.view` saved-view executor
+//! - Any external `9P2000.L` services dialed via `--srv <name>=<addr>` or `/ctl srv`
+//!
+//! Default bootstrap `namespace(6)` mounts `/srv/mdbase` at `/n/mdbase`,
+//! dot-includes `_9p/ns/raw` -> `/raw` and `_9p/ns/inline` -> `/inline`, and
+//! binds `/q` and `/views`. Neither `/raw` nor `/inline` has special casing in
+//! the VFS core.
 
 #![forbid(unsafe_code)]
 
 pub mod error;
-pub mod mdbase_ctl;
-pub mod raw;
+pub mod provenance;
+pub mod srv_mdbase;
+pub mod srv_query;
+pub mod srv_structex;
+pub mod srv_views;
 pub mod staging;
 pub mod store;
-pub mod view_host;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,108 +33,232 @@ use false9::dotfs::{
     DotFsBackend, DotFsCaps, DotFsService, EventLog, Flags, IndexEntry, IndexEntryType,
     compare_paths,
 };
-use false9::{BindOptions, Error, Namespace, Result as F9Result, Service};
+use false9::{
+    BindOptions, Error, Fid, Namespace, NamespaceFallback, NsCtlService, OpenFlags,
+    Result as F9Result, Service, SrvDialer, SrvRegistry, eval_namespace_script,
+};
 use mdbase_connect_client::CollectionClient;
-use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
 
 pub use error::{VfsError, VfsResult};
-pub use mdbase_ctl::MdbaseCtlService;
-pub use raw::RawService;
+pub use provenance::{PortalHub, PortalRouter, PortalScope};
+pub use srv_mdbase::{FacetKind, MdbaseFacetService, MdbaseService};
+pub use srv_query::QueryService;
+pub use srv_structex::{DEFAULT_INLINE_SX, StructexService, StructexTreeService};
+pub use srv_views::ViewsService;
 pub use store::{
     BlobCache, CollectionStore, DiagnosticsEntry, DiagnosticsStore, HoldEntry, LiveSyncHandle,
     MAX_BLOB_CACHE_BYTES, RawDirItem, RawEntry, RawEntryKind, RawStatInfo, RecordSetState,
     RejectedEntry, SyncStatus, prefix_dotfs_path, prefix_index_entry, to_dotfs_path,
 };
-pub use view_host::{
-    IndexMode, MutationIntent, ProjectedRecord, ProjectionHost, ProjectionProvider,
-    apply_mutation_intent, json_to_mdbn_value, mdbn_map_to_json, mdbn_value_to_json,
-    snapshot_projected_records,
-};
 
 const ROOT_NAMESPACE_ID: &str = "mdbase-root";
 const ROOT_DOTFS_NS: &str = "mdbase-root-dotfs";
 
-/// Top-level synthetic collection VFS combining `false9::Namespace`,
-/// [`CollectionStore`], `/raw`, `/.fs`, `/.mdbase`, and Slice 2 [`ProjectionHost`].
+/// Collection-relative path for the root `namespace(6)` configuration script.
+pub const STARTER_NAMESPACE_PATH: &str = "_9p/namespace";
+/// Collection-relative path for the `/raw` union bind fragment.
+pub const STARTER_NS_RAW_PATH: &str = "_9p/ns/raw";
+/// Collection-relative path for the `/inline` structex bind fragment.
+pub const STARTER_NS_INLINE_PATH: &str = "_9p/ns/inline";
+/// Collection-relative path for the starter `/inline` Pike + CEL program.
+pub const STARTER_SX_INLINE_PATH: &str = "_9p/sx/inline.sx";
+
+/// Default bootstrap `namespace(6)` script when `_9p/namespace` is absent.
+pub const STARTER_NAMESPACE: &str = "\
+# mdbase-9p Plan 9 namespace(6) configuration
+mount /srv/mdbase /n/mdbase
+
+. /n/mdbase/files/_9p/ns/raw
+. /n/mdbase/files/_9p/ns/inline
+
+bind /srv/query /q
+bind /srv/views /views
+";
+
+/// Starter `_9p/ns/raw` bind fragment composing `/raw` from `/n/mdbase` facets.
+pub const STARTER_NS_RAW: &str = "\
+# /raw: union of writable record sources, read-only resources, and writable files
+bind -c /n/mdbase/records/source /raw
+bind -a /n/mdbase/resources /raw
+bind -ac /n/mdbase/files /raw
+";
+
+/// Starter `_9p/ns/inline` bind fragment composing body-only seamless `/inline`.
+pub const STARTER_NS_INLINE: &str = "\
+# /inline: body-only seamless CEL span transducer over /n/mdbase/records/body
+bind -c /srv/structex/@over/n/mdbase/records/body/@rule/_9p%2Fsx%2Finline.sx/@@ /inline
+";
+
+/// Starter `_9p/sx/inline.sx` rule content.
+pub const STARTER_SX_INLINE: &str = DEFAULT_INLINE_SX;
+
+/// Configuration options for constructing [`MdbaseVfs`].
+#[derive(Clone, Default)]
+pub struct VfsConfig {
+    /// Optional explicit `namespace(6)` script override (e.g. from `--namespace <path>`).
+    pub namespace_script: Option<String>,
+    /// External 9P services to dial and register under `/srv/<name>` (`name`, `addr`).
+    pub extra_srv: Vec<(String, String)>,
+    /// Seed starter `_9p/*` files into the collection during hydration if missing.
+    pub init_9p: bool,
+    /// Optional dialer for external `/srv/<name>` services (`unix:...`, `tcp:...`).
+    pub srv_dialer: Option<Arc<dyn SrvDialer>>,
+}
+
+/// Pure Plan 9 synthetic VFS assembling `false9::Namespace`, `/srv/*` primitives,
+/// `/ctl`, `/ns`, hidden root `/.fs`, and walk-only `@sx` / `@q` portals.
 pub struct MdbaseVfs {
     store: Arc<CollectionStore>,
     namespace: Arc<Namespace>,
-    raw_service: Arc<RawService>,
-    mdbase_ctl: Arc<MdbaseCtlService>,
+    srv_registry: Arc<SrvRegistry>,
+    ns_ctl: Arc<NsCtlService>,
+    portal_hub: Arc<PortalHub>,
+    _portal_router: Arc<dyn PortalRouter>,
+    mdbase_svc: Arc<MdbaseService>,
     root_dotfs: Arc<DotFsService>,
-    projection_host: Arc<ProjectionHost>,
-    change_forwarder: Option<JoinHandle<()>>,
+    config: VfsConfig,
 }
 
 impl MdbaseVfs {
-    /// Construct a new [`MdbaseVfs`] assembled on a `false9::Namespace`.
-    /// Call [`MdbaseVfs::hydrate`] to perform initial sync before serving traffic,
-    /// or use [`MdbaseVfs::connect_and_hydrate`].
+    /// Construct a new [`MdbaseVfs`] with default configuration and initial bootstrap bindings.
     pub async fn new(client: Arc<CollectionClient>) -> Arc<Self> {
+        let vfs = Self::init_shell(client, VfsConfig::default()).await;
+        if let Err(err) = vfs.reload_namespace().await {
+            tracing::error!(error = %err, "default bootstrap namespace evaluation failed");
+        }
+        vfs
+    }
+
+    /// Construct a new [`MdbaseVfs`] with explicit [`VfsConfig`].
+    ///
+    /// # Errors
+    /// Returns [`VfsError`] if external `--srv` dialing or initial namespace evaluation fails.
+    pub async fn try_with_config(
+        client: Arc<CollectionClient>,
+        config: VfsConfig,
+    ) -> VfsResult<Arc<Self>> {
+        let vfs = Self::init_shell(client, config).await;
+        for (name, addr) in &vfs.config.extra_srv {
+            let _ = vfs
+                .srv_registry
+                .dial_and_register(name, addr)
+                .await
+                .map_err(VfsError::Vfs)?;
+        }
+        vfs.reload_namespace().await?;
+        Ok(vfs)
+    }
+
+    async fn init_shell(client: Arc<CollectionClient>, config: VfsConfig) -> Arc<Self> {
         let store = CollectionStore::new(client);
         let namespace = Namespace::new(ROOT_NAMESPACE_ID);
-        let raw_service = RawService::new(Arc::clone(&store));
-        let mdbase_ctl = MdbaseCtlService::new(Arc::clone(&store));
-        let projection_host = Arc::new(ProjectionHost::new());
+        let srv_registry = SrvRegistry::new();
+        if let Some(ref dialer) = config.srv_dialer {
+            srv_registry.set_dialer(Arc::clone(dialer)).await;
+        }
+
+        let portal_hub = PortalHub::new();
+        let mdbase_svc = MdbaseService::new(Arc::clone(&store), Arc::clone(&portal_hub));
+        let structex_svc = StructexService::new(Arc::clone(&store), Arc::clone(&portal_hub));
+        let query_svc = QueryService::new(Arc::clone(&store), Arc::clone(&portal_hub));
+        let views_svc = ViewsService::new(Arc::clone(&store), Arc::clone(&portal_hub));
+
+        structex_svc.set_namespace(&namespace).await;
+        query_svc.set_namespace(&namespace).await;
+        views_svc.set_namespace(&namespace).await;
+
+        let portal_router: Arc<dyn PortalRouter> = Arc::new(VfsPortalRouter {
+            structex: Arc::clone(&structex_svc),
+            query: Arc::clone(&query_svc),
+        });
+        portal_hub.set_router(&portal_router).await;
+
+        let _ = srv_registry
+            .register(
+                "mdbase",
+                into_service(Arc::clone(&mdbase_svc)),
+                "1-to-1 typed mdbase collection store & tx primitives",
+            )
+            .await;
+        let _ = srv_registry
+            .register(
+                "structex",
+                into_service(structex_svc),
+                "bidirectional Pike structex + CEL span transducer",
+            )
+            .await;
+        let _ = srv_registry
+            .register(
+                "query",
+                into_service(query_svc),
+                "relational Spec 11 walk-combinator query engine",
+            )
+            .await;
+        let _ = srv_registry
+            .register(
+                "views",
+                into_service(views_svc),
+                "saved obsidian.base & mdbase.view executor",
+            )
+            .await;
+
+        let ns_ctl = NsCtlService::new(Arc::clone(&namespace), Arc::clone(&srv_registry));
+        ns_ctl
+            .set_fallback(Arc::new(StarterNamespaceFallback))
+            .await;
 
         let root_backend = Arc::new(RootDotFsBackend {
             store: Arc::clone(&store),
-            projection_host: Arc::clone(&projection_host),
+            namespace: Arc::clone(&namespace),
         });
         let root_dotfs = DotFsService::new(ROOT_DOTFS_NS, root_backend);
-
-        let raw_dyn = into_service(Arc::clone(&raw_service));
-        let mdbase_dyn = into_service(Arc::clone(&mdbase_ctl));
-        let root_dotfs_dyn = into_service(Arc::new(HiddenDotFsService(Arc::clone(&root_dotfs))));
-
-        let _ = namespace
-            .bind("/raw", Arc::clone(&raw_dyn), BindOptions::replace())
-            .await;
-        namespace.bind_aname("raw", raw_dyn).await;
-        let _ = namespace.bind_hidden("/.fs", root_dotfs_dyn).await;
-        let _ = namespace.bind_hidden("/.mdbase", mdbase_dyn).await;
-
-        let mut rx = store.subscribe_changes();
-        let host_bg = Arc::clone(&projection_host);
-        let change_forwarder = Some(tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(seq) => host_bg.notify_all(seq).await,
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        host_bg.notify_all(0).await;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }));
+        let hidden_dotfs = into_service(Arc::new(HiddenDotFsService(Arc::clone(&root_dotfs))));
+        let _ = namespace.bind_hidden("/.fs", hidden_dotfs).await;
 
         Arc::new(Self {
             store,
             namespace,
-            raw_service,
-            mdbase_ctl,
+            srv_registry,
+            ns_ctl,
+            portal_hub,
+            _portal_router: portal_router,
+            mdbase_svc,
             root_dotfs,
-            projection_host,
-            change_forwarder,
+            config,
         })
     }
 
     /// Construct [`MdbaseVfs`] and perform initial full hydration.
     ///
     /// # Errors
-    /// Returns [`VfsError`] if hydrating from the replica fails.
+    /// Returns [`VfsError`] if hydrating from the replica or applying `_9p/namespace` fails.
     pub async fn connect_and_hydrate(client: Arc<CollectionClient>) -> VfsResult<Arc<Self>> {
-        let vfs = Self::new(client).await;
+        Self::connect_and_hydrate_with_config(client, VfsConfig::default()).await
+    }
+
+    /// Construct [`MdbaseVfs`] with custom [`VfsConfig`] and perform initial full hydration.
+    ///
+    /// # Errors
+    /// Returns [`VfsError`] if external `/srv` dialing, hydrating, or namespace setup fails.
+    pub async fn connect_and_hydrate_with_config(
+        client: Arc<CollectionClient>,
+        config: VfsConfig,
+    ) -> VfsResult<Arc<Self>> {
+        let vfs = Self::try_with_config(client, config).await?;
         vfs.hydrate().await?;
         Ok(vfs)
     }
 
-    /// Return the root `false9::Service` suitable for passing directly to
-    /// `false9_9p::{serve_tcp, serve_unix, serve_ws, serve_stdio}`.
+    /// Return the root `false9::Service` suitable for passing directly to `false9-9p`.
     #[must_use]
     pub fn service(&self) -> Arc<dyn Service> {
         into_service(Arc::clone(&self.namespace))
+    }
+
+    /// Alias of [`Self::service`].
+    #[must_use]
+    pub fn as_service(&self) -> Arc<dyn Service> {
+        self.service()
     }
 
     /// Borrow the underlying [`false9::Namespace`].
@@ -139,16 +273,10 @@ impl MdbaseVfs {
         &self.store
     }
 
-    /// Borrow `/raw`'s standalone [`RawService`].
+    /// Borrow `/srv` service registry.
     #[must_use]
-    pub const fn raw_service(&self) -> &Arc<RawService> {
-        &self.raw_service
-    }
-
-    /// Borrow `/.mdbase`'s [`MdbaseCtlService`].
-    #[must_use]
-    pub const fn mdbase_ctl(&self) -> &Arc<MdbaseCtlService> {
-        &self.mdbase_ctl
+    pub const fn srv_registry(&self) -> &Arc<SrvRegistry> {
+        &self.srv_registry
     }
 
     /// Borrow root `/.fs` [`DotFsService`].
@@ -157,12 +285,70 @@ impl MdbaseVfs {
         &self.root_dotfs
     }
 
-    /// Perform initial hydration.
+    /// Borrow the [`PortalHub`] shared across services.
+    #[must_use]
+    pub const fn portal_hub(&self) -> &Arc<PortalHub> {
+        &self.portal_hub
+    }
+
+    /// Perform initial hydration, optional starter `_9p/*` seeding, and namespace evaluation.
     ///
     /// # Errors
-    /// Returns [`VfsError`] if remote hydration fails.
+    /// Returns [`VfsError`] if remote hydration or namespace evaluation fails.
     pub async fn hydrate(&self) -> VfsResult<()> {
-        self.store.hydrate().await
+        self.store.hydrate().await?;
+        if self.config.init_9p {
+            let _ = self.seed_starter_9p().await?;
+        }
+        self.reload_namespace().await
+    }
+
+    /// Re-evaluate the active `namespace(6)` script (`--namespace` override, collection
+    /// `_9p/namespace`, or [`STARTER_NAMESPACE`]).
+    ///
+    /// # Errors
+    /// Returns [`VfsError`] if executing the namespace script fails.
+    pub async fn reload_namespace(&self) -> VfsResult<()> {
+        let script = self.resolve_namespace_script().await;
+        self.namespace.clear_visible().await;
+        self.install_system_mounts().await?;
+
+        let vars = BTreeMap::new();
+        eval_namespace_script(
+            &self.namespace,
+            &self.srv_registry,
+            &script,
+            &vars,
+            Some(&StarterNamespaceFallback),
+        )
+        .await
+        .map_err(VfsError::Vfs)
+    }
+
+    /// Seed missing starter `_9p/*` configuration files into `/n/mdbase/files/_9p/*`.
+    /// Existing files are left untouched. Returns newly created collection paths.
+    ///
+    /// # Errors
+    /// Returns [`VfsError`] if writing files to the collection store fails.
+    pub async fn seed_starter_9p(&self) -> VfsResult<Vec<String>> {
+        let files_svc = self.mdbase_svc.facet_service(FacetKind::Files);
+        let seeds = [
+            (STARTER_NAMESPACE_PATH, STARTER_NAMESPACE),
+            (STARTER_NS_RAW_PATH, STARTER_NS_RAW),
+            (STARTER_NS_INLINE_PATH, STARTER_NS_INLINE),
+            (STARTER_SX_INLINE_PATH, STARTER_SX_INLINE),
+        ];
+        let mut created = Vec::new();
+        for (path, content) in seeds {
+            if self.store.read_bytes(path).await.is_ok() {
+                continue;
+            }
+            write_via_files_facet(files_svc.as_ref(), path, content.as_bytes())
+                .await
+                .map_err(VfsError::Vfs)?;
+            created.push(path.to_owned());
+        }
+        Ok(created)
     }
 
     /// Pull incremental remote changes.
@@ -179,66 +365,128 @@ impl MdbaseVfs {
         self.store.spawn_live_sync(poll_interval)
     }
 
-    /// Snapshot canonical records from `MemState` + `Catalog` for Slice 2 projections.
-    pub async fn projected_records(&self) -> Vec<ProjectedRecord> {
-        snapshot_projected_records(&self.store).await
+    async fn install_system_mounts(&self) -> VfsResult<()> {
+        self.namespace
+            .mount_service(
+                "/srv",
+                self.srv_registry.service(),
+                "",
+                "/srv",
+                BindOptions::replace(),
+            )
+            .await
+            .map_err(VfsError::Vfs)?;
+        self.namespace
+            .mount_service(
+                "/",
+                into_service(Arc::clone(&self.ns_ctl)),
+                "",
+                "nsctl",
+                BindOptions::after(),
+            )
+            .await
+            .map_err(VfsError::Vfs)?;
+        Ok(())
     }
 
-    /// Apply a Slice 2 [`MutationIntent`] to the store.
-    ///
-    /// # Errors
-    /// Returns [`VfsError`] if applying or submitting the intent fails.
-    pub async fn apply_intent(&self, intent: MutationIntent) -> VfsResult<()> {
-        apply_mutation_intent(&self.store, intent).await
-    }
-
-    /// Mount a Slice 2 [`ProjectionProvider`] at `/<mount_name>`.
-    ///
-    /// # Errors
-    /// Returns [`VfsError::InvalidPath`] if `mount_name` collides with reserved root mounts.
-    pub async fn mount_projection(&self, provider: Arc<dyn ProjectionProvider>) -> VfsResult<()> {
-        let name = provider.mount_name().trim_matches('/').to_owned();
-        if name.is_empty() || name == "raw" || name == ".fs" || name == ".mdbase" {
-            return Err(VfsError::InvalidPath(format!(
-                "reserved projection mount name `{name}`"
-            )));
+    async fn resolve_namespace_script(&self) -> String {
+        if let Some(ref script) = self.config.namespace_script {
+            return script.clone();
         }
-        let mount_path = format!("/{name}");
-        self.namespace
-            .bind(&mount_path, provider.service(), BindOptions::replace())
-            .await
-            .map_err(VfsError::Vfs)?;
-        self.projection_host.register(name, provider).await;
-        Ok(())
-    }
-
-    /// Unmount a previously mounted Slice 2 projection.
-    ///
-    /// # Errors
-    /// Returns [`VfsError`] if unbinding fails.
-    pub async fn unmount_projection(&self, mount_name: &str) -> VfsResult<()> {
-        let clean = mount_name.trim_matches('/');
-        let mount_path = format!("/{clean}");
-        self.projection_host.unregister(clean).await;
-        self.namespace
-            .unbind(&mount_path)
-            .await
-            .map_err(VfsError::Vfs)?;
-        Ok(())
+        if let Ok((bytes, _)) = self.store.read_bytes(STARTER_NAMESPACE_PATH).await
+            && let Ok(txt) = std::str::from_utf8(&bytes)
+        {
+            return txt.to_owned();
+        }
+        STARTER_NAMESPACE.to_owned()
     }
 }
 
-impl Drop for MdbaseVfs {
-    fn drop(&mut self) {
-        if let Some(handle) = self.change_forwarder.take() {
-            handle.abort();
+async fn write_via_files_facet(svc: &dyn Service, rel_path: &str, data: &[u8]) -> F9Result<()> {
+    let root = svc.attach("", "init-9p", None).await?;
+    let res = async {
+        let mut cur = root.clone_fid().await?;
+        let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        let Some((leaf, parents)) = parts.split_last() else {
+            let _ = cur.clunk().await;
+            return Err(Error::invalid("empty seed path"));
+        };
+        for dir_seg in parents {
+            if let Ok((_, Some(next))) = cur.walk(&[(*dir_seg).to_owned()]).await {
+                let _ = cur.clunk().await;
+                cur = next;
+            } else {
+                cur.mkdir(dir_seg, 0o755).await?;
+                let (_, next_opt) = cur.walk(&[(*dir_seg).to_owned()]).await?;
+                let next = next_opt.ok_or_else(|| Error::not_found((*dir_seg).to_owned()))?;
+                let _ = cur.clunk().await;
+                cur = next;
+            }
+        }
+        let open_res = cur
+            .create(
+                leaf,
+                OpenFlags::write_only().with_truncate(true),
+                0o644,
+                0,
+                None,
+            )
+            .await;
+        if let Err(err) = open_res {
+            let _ = cur.clunk().await;
+            return Err(err);
+        }
+        let mut off = 0_u64;
+        for chunk in data.chunks(65_536) {
+            let n = cur.write(off, chunk).await?;
+            off = off.saturating_add(u64::from(n));
+        }
+        cur.fsync().await?;
+        cur.clunk().await
+    }
+    .await;
+    let _ = root.clunk().await;
+    res
+}
+
+struct VfsPortalRouter {
+    structex: Arc<StructexService>,
+    query: Arc<QueryService>,
+}
+
+#[async_trait]
+impl PortalRouter for VfsPortalRouter {
+    async fn open_sx_fid(&self, scope: &PortalScope) -> F9Result<Arc<dyn Fid>> {
+        Ok(self.structex.open_scoped_fid(scope))
+    }
+
+    async fn open_q_fid(&self, scope: &PortalScope) -> F9Result<Arc<dyn Fid>> {
+        Ok(self.query.open_scoped_fid(scope))
+    }
+}
+
+struct StarterNamespaceFallback;
+
+impl NamespaceFallback for StarterNamespaceFallback {
+    fn read_fallback(&self, ns_path: &str) -> Option<String> {
+        let norm = ns_path.trim();
+        if norm.ends_with(STARTER_NAMESPACE_PATH) {
+            Some(STARTER_NAMESPACE.to_owned())
+        } else if norm.ends_with(STARTER_NS_RAW_PATH) {
+            Some(STARTER_NS_RAW.to_owned())
+        } else if norm.ends_with(STARTER_NS_INLINE_PATH) {
+            Some(STARTER_NS_INLINE.to_owned())
+        } else if norm.ends_with(STARTER_SX_INLINE_PATH) {
+            Some(STARTER_SX_INLINE.to_owned())
+        } else {
+            None
         }
     }
 }
 
 struct RootDotFsBackend {
     store: Arc<CollectionStore>,
-    projection_host: Arc<ProjectionHost>,
+    namespace: Arc<Namespace>,
 }
 
 #[async_trait]
@@ -253,10 +501,10 @@ impl DotFsBackend for RootDotFsBackend {
 
     async fn snapshot(&self) -> F9Result<(u64, Vec<IndexEntry>)> {
         let seq = self.store.root_event_log().current_seq();
-        let (_, raw_entries) = self.store.dotfs_snapshot().await;
         let raw_root = self.store.stat_path("").await.map_err(Error::from)?;
+        let mounts = self.namespace.snapshot_mounts().await;
 
-        let mut entries = Vec::with_capacity(raw_entries.len().saturating_add(4));
+        let mut entries = Vec::new();
         entries.push(IndexEntry {
             path: "/".to_owned(),
             entry_type: IndexEntryType::Dir,
@@ -269,22 +517,23 @@ impl DotFsBackend for RootDotFsBackend {
             target: None,
         });
 
-        for raw_entry in raw_entries {
-            entries.push(prefix_index_entry(&raw_entry, "raw"));
-        }
-
-        for proj_name in self.projection_host.names().await {
-            entries.push(IndexEntry {
-                path: format!("/{proj_name}"),
-                entry_type: IndexEntryType::Dir,
-                mode: 0o555,
-                length: 0,
-                mtime: raw_root.mtime_sec,
-                version: 1,
-                hash: None,
-                flags: Flags::empty(),
-                target: None,
-            });
+        let mut seen_targets = BTreeSet::new();
+        for mount in mounts {
+            let trimmed = mount.target.trim_matches('/');
+            if trimmed.is_empty() || !seen_targets.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let Ok(svc) = self.namespace.resolve_bind_source(&mount.target).await else {
+                continue;
+            };
+            let Some(backend) = svc.dotfs_backend("") else {
+                continue;
+            };
+            if let Ok((_, sub_entries)) = backend.snapshot().await {
+                for item in sub_entries {
+                    entries.push(prefix_index_entry(&item, trimmed));
+                }
+            }
         }
 
         entries.sort_by(|a, b| compare_paths(&a.path, &b.path));
@@ -307,22 +556,41 @@ impl DotFsBackend for RootDotFsBackend {
                 target: None,
             }));
         }
-        if clean == "raw" {
-            return Ok(self
-                .store
-                .dotfs_stat_entry("/")
-                .await
-                .map(|item| prefix_index_entry(&item, "raw")));
+        let mounts = self.namespace.snapshot_mounts().await;
+        let mut best_target: Option<String> = None;
+        for mount in mounts {
+            let t = mount.target.trim_matches('/');
+            if t.is_empty() {
+                continue;
+            }
+            if (clean == t || clean.starts_with(&format!("{t}/")))
+                && best_target.as_ref().is_none_or(|b| t.len() > b.len())
+            {
+                best_target = Some(t.to_owned());
+            }
         }
-        if let Some(sub) = clean.strip_prefix("raw/") {
-            let dot = to_dotfs_path(sub);
-            return Ok(self
-                .store
-                .dotfs_stat_entry(&dot)
-                .await
-                .map(|item| prefix_index_entry(&item, "raw")));
-        }
-        Ok(None)
+        let Some(target) = best_target else {
+            return Ok(None);
+        };
+        let Ok(svc) = self
+            .namespace
+            .resolve_bind_source(&format!("/{target}"))
+            .await
+        else {
+            return Ok(None);
+        };
+        let Some(backend) = svc.dotfs_backend("") else {
+            return Ok(None);
+        };
+        let sub = clean
+            .strip_prefix(&target)
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let dot = to_dotfs_path(sub);
+        Ok(backend
+            .stat_entry(&dot)
+            .await?
+            .map(|entry| prefix_index_entry(&entry, &target)))
     }
 }
 
@@ -339,7 +607,7 @@ impl Service for HiddenDotFsService {
         aname: &str,
         uname: &str,
         _n_uname: Option<u32>,
-    ) -> F9Result<Arc<dyn false9::Fid>> {
+    ) -> F9Result<Arc<dyn Fid>> {
         if !aname.trim().is_empty() {
             return Err(Error::unsupported(
                 "attach to /.fs with aname is unsupported",
